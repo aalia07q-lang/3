@@ -177,7 +177,7 @@ export function AuthScreen({
           </p>
         </div>
 
-        {/* Server Database Setup Banner (only visible when MONGODB_URI is missing on server/env) */}
+        {/* Server Firebase RTDB Connection Banner (only visible if config/connection check reports an issue) */}
         {dbStatus && !dbStatus.configured && (
           <div
             role="status"
@@ -185,14 +185,14 @@ export function AuthScreen({
           >
             <div className="flex items-center gap-2 text-[#9f122a] font-bold text-sm">
               <AlertCircle className="w-4 h-4 shrink-0 text-[#c81e3a]" />
-              <span>MongoDB Atlas Setup Required</span>
+              <span>Firebase Realtime Database Connection Issue</span>
             </div>
-            <p className="text-xs text-[#7d2434] leading-relaxed">
+            <p className="text-xs text-[#7d2434] leading-relaxed break-words">
               {dbStatus.issue ||
-                'Add MONGODB_URI and DB_NAME="UnlimitedPay" in your server / Vercel Environment Variables so Sign In and live collections connect.'}
+                'Configure FIREBASE_DATABASE_URL on your server / Vercel Environment Variables so Sign In and live RTDB nodes connect.'}
             </p>
-            <p className="text-[11px] font-mono-num text-[#9f122a]">
-              Target DB: {dbStatus.database} · Missing: {dbStatus.missingEnv.join(', ') || 'MONGODB_URI'}
+            <p className="text-[11px] font-mono-num text-[#9f122a] break-all">
+              Target RTDB: {dbStatus.databaseUrl || dbStatus.database}
             </p>
           </div>
         )}

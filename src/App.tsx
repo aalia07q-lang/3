@@ -214,8 +214,8 @@ function CustomerApp({ onAdminLogin }: CustomerAppProps) {
       if (snapshot.balanceRecords !== undefined) setBalanceRecords(snapshot.balanceRecords);
       if (snapshot.teamMembers !== undefined) setTeamMembers(snapshot.teamMembers);
       notify('Orders & data updated');
-    } catch {
-      notify('Could not refresh data.', 'error');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not refresh data.', 'error');
     } finally {
       setPullRefreshing(false);
       pullDistanceRef.current = 0;
@@ -228,7 +228,11 @@ function CustomerApp({ onAdminLogin }: CustomerAppProps) {
   }, [settings.appName]);
 
   useEffect(() => {
-    ensureSeedData().catch(() => {});
+    ensureSeedData().catch((err) => {
+      if (err instanceof Error && err.message) {
+        notify(err.message, 'error');
+      }
+    });
 
     const unsubSettings = subscribeSettings(setSettings);
     const unsubOrders = subscribeOrders(setOrders);

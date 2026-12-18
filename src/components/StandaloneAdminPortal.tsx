@@ -858,7 +858,7 @@ const UserEditorModal = React.memo(function UserEditorModal({
               Edit User (A-to-Z) — {user.uid}
             </h3>
             <p className="text-xs text-[#7d5c65] font-mono-num">
-              Direct MongoDB Sync (UnlimitedPay.users / _id: {user.rtdbKey || user.phone})
+              Direct Firebase RTDB Sync (/users/{user.rtdbKey || user.phone})
             </p>
           </div>
           <button
@@ -8221,7 +8221,9 @@ export function StandaloneAdminPortal({
           if (counts) setDebugCounts(counts);
         });
         notify(
-          err instanceof Error ? err.message : 'Unable to connect to MongoDB Atlas database.',
+          err instanceof Error
+            ? err.message
+            : 'Unable to connect to Firebase Realtime Database.',
           'error'
         );
       }
@@ -8607,46 +8609,23 @@ export function StandaloneAdminPortal({
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-5">
-        {((dbStatus && (!dbStatus.configured || dbStatus.previewFallback)) ||
-          (debugCounts &&
-            (!debugCounts.ok ||
-              Boolean(debugCounts.error) ||
-              debugCounts.uriPresent === false ||
-              Object.values(debugCounts.counts || {}).reduce((s, n) => s + Number(n || 0), 0) ===
-                0))) && (
+        {((dbStatus && !dbStatus.configured) ||
+          (debugCounts && (!debugCounts.ok || Boolean(debugCounts.error)))) && (
           <div
             role="status"
-            className={`rounded-2xl p-4 flex items-start gap-3 border ${
-              debugCounts?.error || (dbStatus && !dbStatus.configured)
-                ? 'bg-rose-50 border-rose-300 text-[#9f122a]'
-                : 'bg-amber-50 border-amber-300 text-amber-900'
-            }`}
+            className="rounded-2xl p-4 flex items-start gap-3 border bg-rose-50 border-rose-300 text-[#9f122a]"
           >
-            <AlertCircle
-              className={`w-5 h-5 shrink-0 mt-0.5 ${
-                debugCounts?.error || (dbStatus && !dbStatus.configured)
-                  ? 'text-[#c81e3a]'
-                  : 'text-amber-600'
-              }`}
-            />
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-[#c81e3a]" />
             <div className="space-y-1 min-w-0">
-              <p className="text-sm font-bold">
-                {debugCounts?.error || (dbStatus && !dbStatus.configured)
-                  ? `MongoDB Atlas Connection / Setup Issue (${debugCounts?.dbName || dbStatus?.database || 'UnlimitedPay'})`
-                  : debugCounts?.uriPresent === false || dbStatus?.previewFallback
-                    ? `Preview Sandbox Active — MONGODB_URI Not Set in Preview (${debugCounts?.dbName || dbStatus?.database || 'UnlimitedPay'})`
-                    : `MongoDB Atlas Connected (${debugCounts?.dbName || 'UnlimitedPay'}) — Collections Empty`}
+              <p className="text-sm font-bold break-words">
+                Firebase Realtime Database Error
+                {debugCounts?.httpStatus ? ` · HTTP ${debugCounts.httpStatus}` : ''}
+                {debugCounts?.firebaseCode ? ` · ${debugCounts.firebaseCode}` : ''}
               </p>
-              <p className="text-xs leading-relaxed break-words">
+              <p className="text-xs leading-relaxed break-words font-mono-num">
                 {debugCounts?.error ||
                   dbStatus?.issue ||
-                  (debugCounts?.uriPresent === false || dbStatus?.previewFallback
-                    ? 'MONGODB_URI is not set in this preview environment (uriPresent: false), so counts start empty. Deploy to Vercel with MONGODB_URI and DB_NAME="UnlimitedPay" attached to Production & Preview to load live Atlas data.'
-                    : `Connected to "${debugCounts?.dbName || 'UnlimitedPay'}" (uriPresent: ${String(Boolean(debugCounts?.uriPresent))}), detected collections: ${
-                        debugCounts?.collections?.length
-                          ? debugCounts.collections.join(', ')
-                          : 'none'
-                      }.`)}
+                  `Unable to reach ${debugCounts?.databaseUrl || dbStatus?.databaseUrl || 'Firebase Realtime Database'}.`}
               </p>
             </div>
           </div>

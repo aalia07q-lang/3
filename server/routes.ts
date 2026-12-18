@@ -1,31 +1,36 @@
 import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
-import type { Db, Document, Filter } from 'mongodb';
 import {
   assertAllowedCollection,
   assertSafeDocId,
   BadRequestError,
-  buildMongoPatchUpdate,
   buildPhoneVariants,
-  docsToKeyedMap,
-  docToRecord,
-  EXISTING_MIGRATED_COLLECTIONS,
-  getDb,
-  getDbName,
-  getEffectiveDbName,
-  getMongoConfigStatus,
-  idFilter,
-  MongoConfigError,
+  DUAL_COLLECTION_FALLBACKS,
+  findRtdbDocByIdOrFallback,
+  FirebaseRtdbError,
+  getFirebaseConfigStatus,
+  getFirebaseDatabaseUrl,
+  normalizeRtdbDoc,
+  normalizeRtdbMap,
+  rawRtdbFetch,
   readAllBalanceRecords,
   readBalanceRecordsForPhone,
   readMergedSettings,
-  redactMongoError,
+  redactUrlSecrets,
   replaceAllBalanceRecordsForPhone,
+  resolveRtdbPrefix,
+  resolveTargetDocPath,
+  RTDB_COLLECTIONS,
+  rtdbDelete,
+  rtdbGet,
+  rtdbPatch,
+  rtdbPut,
+  rtdbShallow,
   sanitizeJsonValue,
   sanitizePlainObject,
   writeBalanceRecordForPhone,
   writeMergedSettings,
-} from './mongo.js';
+} from './firebaseRtdb.js';
 
 const DEFAULT_ADMIN_USERS = new Set(['Madni_Admin', 'Admin_Madni']);
 const DEFAULT_ADMIN_PASS_SHA256 =
@@ -82,27 +87,29 @@ function signAdminSessionToken(actor: string): string {
 }
 
 function handleRouteError(err: unknown, res: Response): void {
-  if (err instanceof MongoConfigError) {
-    res.status(503).json({ error: err.message, code: 'MONGODB_NOT_CONFIGURED' });
+  if (err instanceof FirebaseRtdbError) {
+    res.status(err.httpStatus || 500).json(err.toResponseBody());
     return;
   }
   if (err instanceof BadRequestError) {
-    res.status(400).json({ error: err.message, code: 'BAD_REQUEST' });
+    res.status(400).json({
+      error: err.message,
+      code: err.firebaseCode,
+      firebaseCode: err.firebaseCode,
+      httpStatus: 400,
+      databaseUrl: getFirebaseDatabaseUrl(),
+    });
     return;
   }
-  const message =
-    err instanceof Error && err.message
-      ? err.message
-      : 'Database operation failed.';
-  const isConnError =
-    /ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ServerSelectionError|MongoNetworkError|authentication failed/i.test(
-      message
-    );
-  res.status(isConnError ? 503 : 500).json({
-    error: isConnError
-      ? `MongoDB Atlas connection failed (${getDbName()}): ${message}`
-      : message,
-    code: isConnError ? 'MONGODB_UNAVAILABLE' : 'INTERNAL_ERROR',
+  const rawMessage = redactUrlSecrets(
+    err instanceof Error && err.message ? err.message : 'Firebase Realtime Database request failed.'
+  );
+  res.status(500).json({
+    error: `[HTTP 500] [Firebase: INTERNAL_SERVER_ERROR] ${rawMessage}`,
+    code: 'INTERNAL_SERVER_ERROR',
+    firebaseCode: 'INTERNAL_SERVER_ERROR',
+    httpStatus: 500,
+    databaseUrl: getFirebaseDatabaseUrl(),
   });
 }
 
@@ -114,198 +121,140 @@ function asyncHandler(
   };
 }
 
-const DUAL_COLLECTION_FALLBACKS: Record<string, string> = {
-  auto_sell_orders: 'autoSellOrders',
-  autoSellOrders: 'auto_sell_orders',
-  balance_records: 'balanceRecords',
-  balanceRecords: 'balance_records',
-  app_settings: 'settings',
-  settings: 'app_settings',
-};
-
-async function findDocByIdOrFallback(
-  db: Db,
-  collectionName: string,
-  docId: string
-): Promise<{ colName: string; doc: Document } | null> {
-  const candidates = [collectionName];
-  const paired = DUAL_COLLECTION_FALLBACKS[collectionName];
-  if (paired) candidates.push(paired);
-
-  for (const colName of candidates) {
-    const col = db.collection(colName);
-    const byObjectOrStringId = await col.findOne(idFilter(docId));
-    if (byObjectOrStringId) return { colName, doc: byObjectOrStringId };
-
-    const byFieldId = await col.findOne({ id: docId });
-    if (byFieldId) return { colName, doc: byFieldId };
-
-    if (colName === 'users' || colName === 'deleted_users') {
-      const variants = buildPhoneVariants(docId);
-      const byPhoneOrUid = await col.findOne({
-        $or: [
-          { _id: { $in: variants } },
-          { id: { $in: variants } },
-          { phone: { $in: variants } },
-          { userPhone: { $in: variants } },
-          { uid: docId },
-          { userId: docId },
-        ],
-      } as unknown as Filter<Document>);
-      if (byPhoneOrUid) return { colName, doc: byPhoneOrUid };
-    }
-  }
-
-  return null;
-}
-
-async function resolveTargetFilter(
-  db: Db,
-  collectionName: string,
-  docId: string
-): Promise<{ colName: string; filter: Filter<Document> }> {
-  const matched = await findDocByIdOrFallback(db, collectionName, docId);
-  if (matched) {
-    return {
-      colName: matched.colName,
-      filter: { _id: matched.doc._id } as Filter<Document>,
-    };
-  }
-
-  return {
-    colName: collectionName,
-    filter: { _id: docId } as unknown as Filter<Document>,
-  };
+function countShallowKeys(shallowObj: unknown): number {
+  if (!shallowObj || typeof shallowObj !== 'object') return 0;
+  return Object.keys(shallowObj as Record<string, unknown>).length;
 }
 
 export function createApiRouter(): Router {
   const router = Router();
 
-  // ---- Non-secret Server & Env Configuration Status ----
-  router.get('/config/status', (_req, res) => {
-    const status = getMongoConfigStatus();
-    res.json(status);
+  // ---- Non-secret Server & Firebase RTDB Configuration Status ----
+  router.get('/config/status', async (_req, res) => {
+    try {
+      const prefix = await resolveRtdbPrefix().catch(() => '');
+      const status = getFirebaseConfigStatus();
+      res.json({ ...status, prefix });
+    } catch {
+      res.json(getFirebaseConfigStatus());
+    }
   });
 
-  // ---- Health & MongoDB Atlas Verification (all 11 collections) ----
+  // ---- Health & Firebase Realtime Database Verification ----
   router.get(
     '/health',
     asyncHandler(async (_req, res) => {
-      const config = getMongoConfigStatus();
-      const db = await getDb();
-      await db.command({ ping: 1 });
-      const dbName = await getEffectiveDbName();
-      const countsEntries = await Promise.all(
-        EXISTING_MIGRATED_COLLECTIONS.map(async (colName) => {
-          const count = await db.collection(colName).estimatedDocumentCount();
-          return [colName, count] as const;
+      const prefix = await resolveRtdbPrefix(true);
+      const status = getFirebaseConfigStatus();
+      const entries = await Promise.all(
+        RTDB_COLLECTIONS.map(async (colName) => {
+          const shallow = await rtdbShallow(colName, 8_000);
+          return [colName, countShallowKeys(shallow)] as const;
         })
       );
       const collections: Record<string, number> = {};
-      for (const [k, v] of countsEntries) {
+      for (const [k, v] of entries) {
         collections[k] = v;
       }
       res.json({
         ok: true,
-        uriPresent: config.uriPresent,
-        configured: config.configured,
-        previewFallback: config.previewFallback,
-        mode: config.mode,
-        dbName,
-        database: dbName,
+        uriPresent: status.uriPresent,
+        configured: status.configured,
+        previewFallback: false,
+        mode: status.mode,
+        database: status.databaseUrl,
+        databaseUrl: status.databaseUrl,
+        dbName: status.databaseUrl,
+        prefix,
         collections,
       });
     })
   );
 
-  // ---- Debug Collection Counts (non-secret Atlas connectivity & collection diagnostics) ----
+  // ---- Debug Collection Counts (live Firebase RTDB shallow key counts & exact errors) ----
   router.get('/debug/counts', async (_req, res) => {
-    const config = getMongoConfigStatus();
-    if (config.mode === 'unconfigured') {
-      res.json({
-        ok: false,
-        uriPresent: config.uriPresent,
-        configured: false,
-        previewFallback: false,
-        mode: config.mode,
-        dbName: config.database,
-        database: config.database,
-        collections: [],
-        counts: {},
-        recordCounts: {},
-        error:
-          config.issue ||
-          `MONGODB_URI is not set on the server for database "${config.database}".`,
-      });
-      return;
-    }
-
+    const baseUrl = getFirebaseDatabaseUrl();
     try {
-      const db = await getDb();
-      await db.command({ ping: 1 });
-      const dbName = await getEffectiveDbName();
-
-      let collections: string[] = [...EXISTING_MIGRATED_COLLECTIONS];
-      if (config.mode === 'mongodb-atlas' && typeof db.listCollections === 'function') {
-        const listed = await db.listCollections().toArray();
-        collections = listed
-          .map((c) => String(c.name || '').trim())
-          .filter(Boolean)
-          .sort();
-      }
-
+      const prefix = await resolveRtdbPrefix(true);
+      const prefixPath = prefix ? `${prefix}` : '';
+      const rootShallow = await rawRtdbFetch<Record<string, unknown> | null>(
+        'GET',
+        prefixPath,
+        undefined,
+        { shallow: true, timeoutMs: 8_000 }
+      );
+      const detectedCollections =
+        rootShallow && typeof rootShallow === 'object'
+          ? Object.keys(rootShallow).sort()
+          : [];
       const targetCollections = Array.from(
-        new Set<string>([...EXISTING_MIGRATED_COLLECTIONS, ...collections])
+        new Set<string>([...RTDB_COLLECTIONS, ...detectedCollections])
       );
 
       const entries = await Promise.all(
         targetCollections.map(async (colName) => {
-          const col = db.collection(colName);
-          const [rawCount, docs] = await Promise.all([
-            col.countDocuments({}),
-            col.find({}).toArray(),
-          ]);
-          const unpackedCount =
-            colName === 'app_settings' || colName === 'settings'
-              ? docs.length
-              : Object.keys(docsToKeyedMap(docs, colName)).length;
-          return { colName, rawCount, unpackedCount };
+          const shallow = await rtdbShallow(colName, 10_000);
+          return [colName, countShallowKeys(shallow)] as const;
         })
       );
-
       const counts: Record<string, number> = {};
-      const recordCounts: Record<string, number> = {};
-      for (const item of entries) {
-        counts[item.colName] = item.rawCount;
-        recordCounts[item.colName] = item.unpackedCount;
+      for (const [k, v] of entries) {
+        counts[k] = v;
       }
 
       res.json({
         ok: true,
-        uriPresent: config.uriPresent,
-        configured: config.configured,
-        previewFallback: config.previewFallback,
-        mode: config.mode,
-        dbName,
-        database: dbName,
-        collections,
+        uriPresent: true,
+        configured: true,
+        previewFallback: false,
+        mode: 'firebase-rtdb',
+        dbName: baseUrl,
+        database: baseUrl,
+        databaseUrl: baseUrl,
+        prefix,
+        collections: detectedCollections,
         counts,
-        recordCounts,
+        recordCounts: counts,
+        httpStatus: 200,
+        firebaseCode: null,
         error: null,
       });
     } catch (err) {
-      res.json({
+      if (err instanceof FirebaseRtdbError) {
+        res.status(err.httpStatus || 500).json({
+          ok: false,
+          uriPresent: Boolean(baseUrl),
+          configured: false,
+          previewFallback: false,
+          mode: 'firebase-rtdb',
+          dbName: baseUrl,
+          database: baseUrl,
+          databaseUrl: baseUrl,
+          collections: [],
+          counts: {},
+          recordCounts: {},
+          httpStatus: err.httpStatus,
+          firebaseCode: err.firebaseCode,
+          error: err.message,
+        });
+        return;
+      }
+      const msg = redactUrlSecrets(err);
+      res.status(500).json({
         ok: false,
-        uriPresent: config.uriPresent,
-        configured: config.configured,
-        previewFallback: config.previewFallback,
-        mode: config.mode,
-        dbName: getDbName(),
-        database: getDbName(),
+        uriPresent: Boolean(baseUrl),
+        configured: false,
+        previewFallback: false,
+        mode: 'firebase-rtdb',
+        dbName: baseUrl,
+        database: baseUrl,
+        databaseUrl: baseUrl,
         collections: [],
         counts: {},
         recordCounts: {},
-        error: redactMongoError(err),
+        httpStatus: 500,
+        firebaseCode: 'INTERNAL_SERVER_ERROR',
+        error: `[HTTP 500] [Firebase: INTERNAL_SERVER_ERROR] ${msg}`,
       });
     }
   });
@@ -318,12 +267,22 @@ export function createApiRouter(): Router {
       const identifier = String(body.identifier || '').trim();
       const password = String(body.password || '');
       if (!identifier || !password) {
-        res.status(401).json({ authorized: false, error: 'Missing credentials.' });
+        res.status(401).json({
+          authorized: false,
+          httpStatus: 401,
+          firebaseCode: 'UNAUTHORIZED',
+          error: '[HTTP 401] Missing admin credentials.',
+        });
         return;
       }
 
       if (!isValidAdminCreds(identifier, password)) {
-        res.status(401).json({ authorized: false, error: 'Invalid admin credentials.' });
+        res.status(401).json({
+          authorized: false,
+          httpStatus: 401,
+          firebaseCode: 'UNAUTHORIZED',
+          error: '[HTTP 401] Invalid admin credentials.',
+        });
         return;
       }
 
@@ -332,69 +291,75 @@ export function createApiRouter(): Router {
     })
   );
 
-  // ---- Full Snapshot Read (Direct MongoDB Atlas Cluster0 "UnlimitedPay") ----
+  // ---- Full Snapshot Read (Direct Firebase Realtime Database) ----
   router.get(
     '/db/snapshot',
     asyncHandler(async (req, res) => {
       const includeDeletedUsers = req.query.includeDeletedUsers === 'true';
       const phone = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
 
-      const db = await getDb();
-
       const [
         settings,
-        userDocs,
-        orderDocs,
-        autoSellDocs,
-        autoSellCamelDocs,
-        depositDocs,
-        deletedUserDocs,
-        buyCatalogDocs,
-        tutorialDocs,
-        transactionDocs,
-        editLogDocs,
-        sellItemDocs,
-        screenshotDocs,
+        usersRaw,
+        ordersRaw,
+        tradeOrdersRaw,
+        autoSellRaw,
+        autoSellCamelRaw,
+        depositsRaw,
+        deletedUsersRaw,
+        buyCatalogRaw,
+        tutorialsRaw,
+        transactionsRaw,
+        editLogsRaw,
+        sellItemsRaw,
+        usedScreenshotsRaw,
+        screenshotsRaw,
         balanceRecords,
         allBalanceRecords,
       ] = await Promise.all([
-        readMergedSettings(db),
-        db.collection('users').find({}).toArray(),
-        db.collection('orders').find({}).toArray(),
-        db.collection('auto_sell_orders').find({}).toArray(),
-        db.collection('autoSellOrders').find({}).toArray(),
-        db.collection('deposits').find({}).toArray(),
-        includeDeletedUsers
-          ? db.collection('deleted_users').find({}).toArray()
-          : Promise.resolve([] as Document[]),
-        db.collection('buy_orders_catalog').find({}).toArray(),
-        db.collection('tutorials').find({}).toArray(),
-        db.collection('transactions').find({}).toArray(),
-        db.collection('user_edit_logs').find({}).toArray(),
-        db.collection('sell_items').find({}).toArray(),
-        db.collection('payment_screenshots').find({}).toArray(),
-        phone
-          ? readBalanceRecordsForPhone(db, phone)
-          : Promise.resolve(null as Record<string, Record<string, unknown>> | null),
-        !phone
-          ? readAllBalanceRecords(db)
-          : Promise.resolve(null as Record<string, Record<string, unknown>> | null),
+        readMergedSettings(),
+        rtdbGet<unknown>('users'),
+        rtdbGet<unknown>('orders'),
+        rtdbGet<unknown>('tradeOrders'),
+        rtdbGet<unknown>('auto_sell_orders'),
+        rtdbGet<unknown>('autoSellOrders'),
+        rtdbGet<unknown>('deposits'),
+        includeDeletedUsers ? rtdbGet<unknown>('deleted_users') : Promise.resolve(null),
+        rtdbGet<unknown>('buy_orders_catalog'),
+        rtdbGet<unknown>('tutorials'),
+        rtdbGet<unknown>('transactions'),
+        rtdbGet<unknown>('user_edit_logs'),
+        rtdbGet<unknown>('sell_items'),
+        rtdbGet<unknown>('used_payment_screenshots'),
+        rtdbGet<unknown>('payment_screenshots'),
+        phone ? readBalanceRecordsForPhone(phone) : Promise.resolve(null),
+        !phone ? readAllBalanceRecords() : Promise.resolve(null),
       ]);
+
+      const mergedOrders = {
+        ...normalizeRtdbMap(tradeOrdersRaw, 'tradeOrders'),
+        ...normalizeRtdbMap(ordersRaw, 'orders'),
+      };
+
+      const mergedScreenshots = {
+        ...normalizeRtdbMap(screenshotsRaw, 'payment_screenshots'),
+        ...normalizeRtdbMap(usedScreenshotsRaw, 'used_payment_screenshots'),
+      };
 
       res.json({
         settings,
-        users: docsToKeyedMap(userDocs, 'users'),
-        orders: docsToKeyedMap(orderDocs, 'orders'),
-        auto_sell_orders: docsToKeyedMap(autoSellDocs, 'auto_sell_orders'),
-        autoSellOrders: docsToKeyedMap(autoSellCamelDocs, 'autoSellOrders'),
-        deposits: docsToKeyedMap(depositDocs, 'deposits'),
-        deleted_users: docsToKeyedMap(deletedUserDocs, 'deleted_users'),
-        buy_orders_catalog: docsToKeyedMap(buyCatalogDocs, 'buy_orders_catalog'),
-        tutorials: docsToKeyedMap(tutorialDocs, 'tutorials'),
-        transactions: docsToKeyedMap(transactionDocs, 'transactions'),
-        user_edit_logs: docsToKeyedMap(editLogDocs, 'user_edit_logs'),
-        sell_items: docsToKeyedMap(sellItemDocs, 'sell_items'),
-        payment_screenshots: docsToKeyedMap(screenshotDocs, 'payment_screenshots'),
+        users: normalizeRtdbMap(usersRaw, 'users'),
+        orders: mergedOrders,
+        auto_sell_orders: normalizeRtdbMap(autoSellRaw, 'auto_sell_orders'),
+        autoSellOrders: normalizeRtdbMap(autoSellCamelRaw, 'autoSellOrders'),
+        deposits: normalizeRtdbMap(depositsRaw, 'deposits'),
+        deleted_users: normalizeRtdbMap(deletedUsersRaw, 'deleted_users'),
+        buy_orders_catalog: normalizeRtdbMap(buyCatalogRaw, 'buy_orders_catalog'),
+        tutorials: normalizeRtdbMap(tutorialsRaw, 'tutorials'),
+        transactions: normalizeRtdbMap(transactionsRaw, 'transactions'),
+        user_edit_logs: normalizeRtdbMap(editLogsRaw, 'user_edit_logs'),
+        sell_items: normalizeRtdbMap(sellItemsRaw, 'sell_items'),
+        payment_screenshots: mergedScreenshots,
         balanceRecords,
         allBalanceRecords,
       });
@@ -405,8 +370,7 @@ export function createApiRouter(): Router {
   router.get(
     '/db/settings',
     asyncHandler(async (_req, res) => {
-      const db = await getDb();
-      const merged = await readMergedSettings(db);
+      const merged = await readMergedSettings();
       res.json({ exists: merged !== null, data: merged });
     })
   );
@@ -415,8 +379,7 @@ export function createApiRouter(): Router {
     '/db/settings/:subKey',
     asyncHandler(async (req, res) => {
       const subKey = assertSafeDocId(req.params.subKey);
-      const db = await getDb();
-      const merged = await readMergedSettings(db);
+      const merged = await readMergedSettings();
       const val =
         merged && Object.prototype.hasOwnProperty.call(merged, subKey)
           ? merged[subKey]
@@ -428,8 +391,7 @@ export function createApiRouter(): Router {
   router.put(
     '/db/settings',
     asyncHandler(async (req, res) => {
-      const db = await getDb();
-      await writeMergedSettings(db, 'PUT', req.body);
+      await writeMergedSettings('PUT', req.body);
       res.json({ ok: true });
     })
   );
@@ -437,8 +399,7 @@ export function createApiRouter(): Router {
   router.patch(
     '/db/settings',
     asyncHandler(async (req, res) => {
-      const db = await getDb();
-      await writeMergedSettings(db, 'PATCH', req.body);
+      await writeMergedSettings('PATCH', req.body);
       res.json({ ok: true });
     })
   );
@@ -447,7 +408,6 @@ export function createApiRouter(): Router {
     '/db/settings/:subKey',
     asyncHandler(async (req, res) => {
       const subKey = assertSafeDocId(req.params.subKey);
-      const db = await getDb();
       const payload =
         req.body &&
         typeof req.body === 'object' &&
@@ -455,7 +415,7 @@ export function createApiRouter(): Router {
         Object.prototype.hasOwnProperty.call(req.body, '__scalarValue')
           ? (req.body as Record<string, unknown>).__scalarValue
           : req.body;
-      await writeMergedSettings(db, 'PUT', payload, subKey);
+      await writeMergedSettings('PUT', payload, subKey);
       res.json({ ok: true });
     })
   );
@@ -464,8 +424,7 @@ export function createApiRouter(): Router {
     '/db/settings/:subKey',
     asyncHandler(async (req, res) => {
       const subKey = assertSafeDocId(req.params.subKey);
-      const db = await getDb();
-      await writeMergedSettings(db, 'PATCH', req.body, subKey);
+      await writeMergedSettings('PATCH', req.body, subKey);
       res.json({ ok: true });
     })
   );
@@ -475,8 +434,7 @@ export function createApiRouter(): Router {
     '/db/balance-records/:phone',
     asyncHandler(async (req, res) => {
       const phone = assertSafeDocId(req.params.phone);
-      const db = await getDb();
-      const records = await readBalanceRecordsForPhone(db, phone);
+      const records = await readBalanceRecordsForPhone(phone);
       res.json({ data: records });
     })
   );
@@ -486,8 +444,7 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const phone = assertSafeDocId(req.params.phone);
       const recId = assertSafeDocId(req.params.recId);
-      const db = await getDb();
-      const records = await readBalanceRecordsForPhone(db, phone);
+      const records = await readBalanceRecordsForPhone(phone);
       const rec = records[recId] ?? null;
       res.json({ exists: rec !== null, data: rec });
     })
@@ -497,9 +454,8 @@ export function createApiRouter(): Router {
     '/db/balance-records/:phone',
     asyncHandler(async (req, res) => {
       const phone = assertSafeDocId(req.params.phone);
-      const db = await getDb();
       const body = sanitizePlainObject(req.body);
-      await replaceAllBalanceRecordsForPhone(db, phone, body);
+      await replaceAllBalanceRecordsForPhone(phone, body);
       res.json({ ok: true });
     })
   );
@@ -509,9 +465,8 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const phone = assertSafeDocId(req.params.phone);
       const recId = assertSafeDocId(req.params.recId);
-      const db = await getDb();
       const body = sanitizePlainObject(req.body);
-      await writeBalanceRecordForPhone(db, phone, recId, 'PUT', body);
+      await writeBalanceRecordForPhone(phone, recId, 'PUT', body);
       res.json({ ok: true });
     })
   );
@@ -521,14 +476,13 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const phone = assertSafeDocId(req.params.phone);
       const recId = assertSafeDocId(req.params.recId);
-      const db = await getDb();
       const body = sanitizePlainObject(req.body);
-      await writeBalanceRecordForPhone(db, phone, recId, 'PATCH', body);
+      await writeBalanceRecordForPhone(phone, recId, 'PATCH', body);
       res.json({ ok: true });
     })
   );
 
-  // ---- Payment Screenshots Duplicate Detection Routes (collection: payment_screenshots) ----
+  // ---- Payment Screenshots Duplicate Detection Routes ----
   router.post(
     '/db/screenshots/check',
     asyncHandler(async (req, res) => {
@@ -536,38 +490,46 @@ export function createApiRouter(): Router {
       const rawKeys = Array.isArray(body.keys) ? body.keys : [];
       const keys = rawKeys
         .map((k) => String(k || '').trim())
-        .filter((k) => k.length > 0 && !k.startsWith('$') && !k.includes('\0'));
+        .filter((k) => k.length > 0 && !k.includes('/') && !k.includes('..'));
 
       if (keys.length === 0) {
         res.json({ matchedKey: null, record: null });
         return;
       }
 
-      const db = await getDb();
-      const col = db.collection('payment_screenshots');
-      const docs = await col
-        .find({
-          $or: [
-            { _id: { $in: keys } },
-            { hash: { $in: keys } },
-            { rawFileHash: { $in: keys } },
-            { pixelHash: { $in: keys } },
-            { metaSignature: { $in: keys } },
-          ],
-        } as unknown as Filter<Document>)
-        .limit(5)
-        .toArray();
-
-      if (docs.length === 0) {
-        res.json({ matchedKey: null, record: null });
-        return;
+      // Direct key lookup in both used_payment_screenshots and payment_screenshots first
+      for (const candidateKey of keys) {
+        const [usedDoc, payDoc] = await Promise.all([
+          rtdbGet<Record<string, unknown>>(`used_payment_screenshots/${candidateKey}`),
+          rtdbGet<Record<string, unknown>>(`payment_screenshots/${candidateKey}`),
+        ]);
+        const hit = usedDoc || payDoc;
+        const norm = normalizeRtdbDoc(hit, candidateKey);
+        if (norm) {
+          res.json({ matchedKey: candidateKey, record: norm });
+          return;
+        }
       }
 
-      const matched = docToRecord(docs[0]);
-      res.json({
-        matchedKey: String(matched._id || matched.hash || keys[0]),
-        record: matched,
-      });
+      // Secondary hash-field scan across stored screenshots
+      const keySet = new Set(keys);
+      const [usedAll, payAll] = await Promise.all([
+        rtdbGet<unknown>('used_payment_screenshots'),
+        rtdbGet<unknown>('payment_screenshots'),
+      ]);
+      const merged = {
+        ...normalizeRtdbMap(payAll, 'payment_screenshots'),
+        ...normalizeRtdbMap(usedAll, 'used_payment_screenshots'),
+      };
+      for (const [k, rec] of Object.entries(merged)) {
+        const fields = [rec.hash, rec.rawFileHash, rec.pixelHash, rec.metaSignature, k];
+        if (fields.some((f) => typeof f === 'string' && keySet.has(f))) {
+          res.json({ matchedKey: k, record: rec });
+          return;
+        }
+      }
+
+      res.json({ matchedKey: null, record: null });
     })
   );
 
@@ -575,13 +537,16 @@ export function createApiRouter(): Router {
     '/db/screenshots/:hashKey',
     asyncHandler(async (req, res) => {
       const hashKey = assertSafeDocId(req.params.hashKey);
-      const db = await getDb();
-      const doc = await db.collection('payment_screenshots').findOne(idFilter(hashKey));
-      if (!doc) {
+      const [usedDoc, payDoc] = await Promise.all([
+        rtdbGet<unknown>(`used_payment_screenshots/${hashKey}`),
+        rtdbGet<unknown>(`payment_screenshots/${hashKey}`),
+      ]);
+      const norm = normalizeRtdbDoc(usedDoc || payDoc, hashKey);
+      if (!norm) {
         res.json({ exists: false, data: null });
         return;
       }
-      res.json({ exists: true, data: docToRecord(doc) });
+      res.json({ exists: true, data: norm });
     })
   );
 
@@ -590,14 +555,11 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const hashKey = assertSafeDocId(req.params.hashKey);
       const body = sanitizePlainObject(req.body);
-      delete body._id;
-      const db = await getDb();
-      const { filter } = await resolveTargetFilter(db, 'payment_screenshots', hashKey);
-      await db.collection('payment_screenshots').updateOne(
-        filter,
-        { $set: { ...body, id: typeof body.id === 'string' && body.id ? body.id : hashKey } },
-        { upsert: true }
-      );
+      const payload = {
+        ...body,
+        id: typeof body.id === 'string' && body.id ? body.id : hashKey,
+      };
+      await rtdbPut(`used_payment_screenshots/${hashKey}`, payload);
       res.json({ ok: true });
     })
   );
@@ -607,36 +569,58 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const hashKey = assertSafeDocId(req.params.hashKey);
       const body = sanitizePlainObject(req.body);
-      const updateDoc = buildMongoPatchUpdate(body);
-      if (!updateDoc.$set && !updateDoc.$unset) {
+      if (Object.keys(body).length === 0) {
         res.json({ ok: true });
         return;
       }
-      const db = await getDb();
-      const { filter } = await resolveTargetFilter(db, 'payment_screenshots', hashKey);
-      await db.collection('payment_screenshots').updateOne(filter, updateDoc, { upsert: true });
+      await rtdbPatch(`used_payment_screenshots/${hashKey}`, body);
       res.json({ ok: true });
     })
   );
 
-  // ---- Generic Collection & Document Routes by _id ----
+  // ---- Generic Collection & Document Routes (Direct Firebase RTDB) ----
   router.get(
     '/db/collection/:collection',
     asyncHandler(async (req, res) => {
       const colName = assertAllowedCollection(req.params.collection);
-      const db = await getDb();
       if (colName === 'balance_records' || colName === 'balanceRecords') {
-        const data = await readAllBalanceRecords(db);
+        const data = await readAllBalanceRecords();
         res.json({ data });
         return;
       }
       if (colName === 'app_settings' || colName === 'settings') {
-        const data = (await readMergedSettings(db)) || {};
+        const data = (await readMergedSettings()) || {};
         res.json({ data });
         return;
       }
-      const docs = await db.collection(colName).find({}).toArray();
-      res.json({ data: docsToKeyedMap(docs, colName) });
+      if (colName === 'orders') {
+        const [tradeRaw, ordRaw] = await Promise.all([
+          rtdbGet<unknown>('tradeOrders'),
+          rtdbGet<unknown>('orders'),
+        ]);
+        res.json({
+          data: {
+            ...normalizeRtdbMap(tradeRaw, 'tradeOrders'),
+            ...normalizeRtdbMap(ordRaw, 'orders'),
+          },
+        });
+        return;
+      }
+      if (colName === 'payment_screenshots' || colName === 'used_payment_screenshots') {
+        const [payRaw, usedRaw] = await Promise.all([
+          rtdbGet<unknown>('payment_screenshots'),
+          rtdbGet<unknown>('used_payment_screenshots'),
+        ]);
+        res.json({
+          data: {
+            ...normalizeRtdbMap(payRaw, 'payment_screenshots'),
+            ...normalizeRtdbMap(usedRaw, 'used_payment_screenshots'),
+          },
+        });
+        return;
+      }
+      const raw = await rtdbGet<unknown>(colName);
+      res.json({ data: normalizeRtdbMap(raw, colName) });
     })
   );
 
@@ -645,17 +629,17 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const colName = assertAllowedCollection(req.params.collection);
       const mapBody = sanitizePlainObject(req.body);
-      const db = await getDb();
-      const col = db.collection(colName);
+      const patchMap: Record<string, unknown> = {};
 
       for (const [docId, rawVal] of Object.entries(mapBody)) {
         if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
         const cleanId = assertSafeDocId(docId);
         const docFields = { ...(rawVal as Record<string, unknown>) };
-        delete docFields._id;
         docFields.id = typeof docFields.id === 'string' && docFields.id ? docFields.id : cleanId;
-        const { filter } = await resolveTargetFilter(db, colName, cleanId);
-        await col.updateOne(filter, { $set: docFields }, { upsert: true });
+        patchMap[cleanId] = docFields;
+      }
+      if (Object.keys(patchMap).length > 0) {
+        await rtdbPatch(colName, patchMap);
       }
       res.json({ ok: true });
     })
@@ -666,14 +650,13 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const colName = assertAllowedCollection(req.params.collection);
       const docId = assertSafeDocId(req.params.id);
-      const db = await getDb();
 
-      const matched = await findDocByIdOrFallback(db, colName, docId);
+      const matched = await findRtdbDocByIdOrFallback(colName, docId);
       if (!matched) {
         res.json({ exists: false, data: null });
         return;
       }
-      res.json({ exists: true, data: docToRecord(matched.doc) });
+      res.json({ exists: true, data: matched.data });
     })
   );
 
@@ -683,31 +666,25 @@ export function createApiRouter(): Router {
       const colName = assertAllowedCollection(req.params.collection);
       const docId = assertSafeDocId(req.params.id);
       const body = sanitizePlainObject(req.body);
-      delete body._id;
       const payload = {
         ...body,
         id: typeof body.id === 'string' && body.id ? body.id : docId,
       };
 
-      const db = await getDb();
-      const { colName: resolvedCol, filter } = await resolveTargetFilter(db, colName, docId);
-      await db.collection(resolvedCol).updateOne(filter, { $set: payload }, { upsert: true });
+      const resolved = await resolveTargetDocPath(colName, docId);
+      await rtdbPut(`${resolved.colName}/${resolved.key}`, payload);
 
-      // If dual collection auto_sell_orders / autoSellOrders existed in both, keep consistent
-      const pairedAutoSellCol =
-        resolvedCol === 'auto_sell_orders'
+      // Keep paired auto_sell_orders / autoSellOrders consistent if doc exists in partner node
+      const pairedAutoCol =
+        resolved.colName === 'auto_sell_orders'
           ? 'autoSellOrders'
-          : resolvedCol === 'autoSellOrders'
+          : resolved.colName === 'autoSellOrders'
           ? 'auto_sell_orders'
           : null;
-      if (pairedAutoSellCol) {
-        const pairedExisting = await db
-          .collection(pairedAutoSellCol)
-          .findOne(idFilter(docId), { projection: { _id: 1 } });
-        if (pairedExisting) {
-          await db
-            .collection(pairedAutoSellCol)
-            .updateOne({ _id: pairedExisting._id } as Filter<Document>, { $set: payload });
+      if (pairedAutoCol) {
+        const partnerExists = await rtdbShallow(`${pairedAutoCol}/${resolved.key}`).catch(() => null);
+        if (partnerExists) {
+          await rtdbPut(`${pairedAutoCol}/${resolved.key}`, payload);
         }
       }
 
@@ -721,31 +698,25 @@ export function createApiRouter(): Router {
       const colName = assertAllowedCollection(req.params.collection);
       const docId = assertSafeDocId(req.params.id);
       const body = sanitizePlainObject(req.body);
-      const updateDoc = buildMongoPatchUpdate(body);
 
-      if (!updateDoc.$set && !updateDoc.$unset) {
+      if (Object.keys(body).length === 0) {
         res.json({ ok: true });
         return;
       }
 
-      const db = await getDb();
-      const { colName: resolvedCol, filter } = await resolveTargetFilter(db, colName, docId);
-      await db.collection(resolvedCol).updateOne(filter, updateDoc, { upsert: true });
+      const resolved = await resolveTargetDocPath(colName, docId);
+      await rtdbPatch(`${resolved.colName}/${resolved.key}`, body);
 
-      const pairedAutoSellCol =
-        resolvedCol === 'auto_sell_orders'
+      const pairedAutoCol =
+        resolved.colName === 'auto_sell_orders'
           ? 'autoSellOrders'
-          : resolvedCol === 'autoSellOrders'
+          : resolved.colName === 'autoSellOrders'
           ? 'auto_sell_orders'
           : null;
-      if (pairedAutoSellCol) {
-        const pairedExisting = await db
-          .collection(pairedAutoSellCol)
-          .findOne(idFilter(docId), { projection: { _id: 1 } });
-        if (pairedExisting) {
-          await db
-            .collection(pairedAutoSellCol)
-            .updateOne({ _id: pairedExisting._id } as Filter<Document>, updateDoc);
+      if (pairedAutoCol) {
+        const partnerExists = await rtdbShallow(`${pairedAutoCol}/${resolved.key}`).catch(() => null);
+        if (partnerExists) {
+          await rtdbPatch(`${pairedAutoCol}/${resolved.key}`, body);
         }
       }
 
@@ -764,12 +735,16 @@ export function createApiRouter(): Router {
       if (!/^[a-zA-Z0-9_-]+$/.test(fieldName) || !/^[a-zA-Z0-9_-]+$/.test(subKey)) {
         throw new BadRequestError('Invalid nested field path.');
       }
-      const cleanVal = sanitizeJsonValue(req.body, 0);
-      const db = await getDb();
-      const { colName: resolvedCol, filter } = await resolveTargetFilter(db, colName, docId);
-      await db
-        .collection(resolvedCol)
-        .updateOne(filter, { $set: { [`${fieldName}.${subKey}`]: cleanVal } }, { upsert: true });
+      const rawBody =
+        req.body &&
+        typeof req.body === 'object' &&
+        !Array.isArray(req.body) &&
+        Object.prototype.hasOwnProperty.call(req.body, '__scalarValue')
+          ? (req.body as Record<string, unknown>).__scalarValue
+          : req.body;
+      const cleanVal = sanitizeJsonValue(rawBody, 0);
+      const resolved = await resolveTargetDocPath(colName, docId);
+      await rtdbPut(`${resolved.colName}/${resolved.key}/${fieldName}/${subKey}`, cleanVal ?? null);
       res.json({ ok: true });
     })
   );
@@ -779,21 +754,34 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const colName = assertAllowedCollection(req.params.collection);
       const docId = assertSafeDocId(req.params.id);
-      const db = await getDb();
 
-      const matched = await findDocByIdOrFallback(db, colName, docId);
+      const matched = await findRtdbDocByIdOrFallback(colName, docId);
       if (matched) {
-        await db.collection(matched.colName).deleteOne({ _id: matched.doc._id } as Filter<Document>);
+        await rtdbDelete(`${matched.colName}/${matched.key}`);
       } else {
-        await db.collection(colName).deleteOne(idFilter(docId));
+        await rtdbDelete(`${colName}/${docId}`);
       }
-      const pairedCol = DUAL_COLLECTION_FALLBACKS[colName];
-      if (pairedCol) {
-        await db.collection(pairedCol).deleteOne(idFilter(docId));
+
+      const fallbacks = DUAL_COLLECTION_FALLBACKS[colName] || [];
+      for (const partnerCol of fallbacks) {
+        if (partnerCol === matched?.colName) continue;
+        const exists = await rtdbShallow(`${partnerCol}/${docId}`).catch(() => null);
+        if (exists) {
+          await rtdbDelete(`${partnerCol}/${docId}`);
+        }
       }
+
       if (colName === 'deleted_users') {
-        await db.collection('deleted_users').deleteMany({ phone: docId });
+        for (const variant of buildPhoneVariants(docId)) {
+          if (variant !== matched?.key) {
+            const exists = await rtdbShallow(`deleted_users/${variant}`).catch(() => null);
+            if (exists) {
+              await rtdbDelete(`deleted_users/${variant}`);
+            }
+          }
+        }
       }
+
       res.json({ ok: true });
     })
   );

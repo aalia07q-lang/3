@@ -42,7 +42,7 @@ import {
   type UserProfile,
 } from '../types';
 
-const LOCAL_CACHE_KEY = 'unlimitedpay_mongo_ui_cache_v1';
+const LOCAL_CACHE_KEY = 'unlimitedpay_rtdb_ui_cache_v1';
 
 export const FIXED_USDT_RATE_PKR = 299;
 export const MIN_COLLECTION_BALANCE_PKR = MIN_PKR_DEPOSIT;
@@ -738,10 +738,10 @@ export function normalizeSettings(raw: unknown): AppSettings {
   };
 }
 
-// ---- Direct MongoDB Atlas API Transport (/api/db/* -> UnlimitedPay) ----
-const DB_DEFAULT_TIMEOUT_MS = 10_000;
-const DB_PREFETCH_TIMEOUT_MS = 5_500;
-const DB_BULK_TIMEOUT_MS = 20_000;
+// ---- Direct Firebase Realtime Database API Transport (/api/db/* -> FIREBASE_DATABASE_URL) ----
+const DB_DEFAULT_TIMEOUT_MS = 12_000;
+const DB_PREFETCH_TIMEOUT_MS = 6_000;
+const DB_BULK_TIMEOUT_MS = 22_000;
 
 const API_BASE_URL = String(
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env
@@ -760,9 +760,11 @@ export interface DbConfigStatus {
   configured: boolean;
   uriPresent?: boolean;
   previewFallback?: boolean;
-  mode?: 'mongodb-atlas' | 'preview-sandbox' | 'unconfigured';
+  mode?: 'firebase-rtdb' | 'unconfigured';
   validFormat: boolean;
   database: string;
+  databaseUrl?: string;
+  prefix?: string;
   collections: string[];
   missingEnv: string[];
   issue: string | null;
@@ -775,10 +777,29 @@ export async function fetchDbConfigStatus(): Promise<DbConfigStatus | null> {
       { method: 'GET', cache: 'no-store' },
       DB_PREFETCH_TIMEOUT_MS
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errMsg = await parseErrorFromResponse(res, 'Firebase config check failed');
+      return {
+        configured: false,
+        validFormat: false,
+        mode: 'unconfigured',
+        database: 'Firebase Realtime Database',
+        collections: [],
+        missingEnv: [],
+        issue: errMsg,
+      };
+    }
     return (await res.json()) as DbConfigStatus;
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      configured: false,
+      validFormat: false,
+      mode: 'unconfigured',
+      database: 'Firebase Realtime Database',
+      collections: [],
+      missingEnv: [],
+      issue: err instanceof Error ? err.message : 'Unable to reach /api/config/status.',
+    };
   }
 }
 
@@ -837,9 +858,15 @@ async function fetchWithTimeout(
     return await fetch(apiUrl(url), { ...init, signal: controller.signal });
   } catch (err) {
     if (timedOut) {
-      throw new Error('MongoDB Atlas request timed out. Please check your connection and try again.');
+      throw new Error(
+        '[HTTP 504] [Firebase: NETWORK_TIMEOUT] Firebase Realtime Database request timed out. Please check your connection and try again.'
+      );
     }
-    throw err;
+    const rawMsg = err instanceof Error ? err.message : String(err || 'Network request failed');
+    if (/^\[HTTP\s+\d+\]/i.test(rawMsg)) {
+      throw err;
+    }
+    throw new Error(`[HTTP 0] [Firebase: NETWORK_ERROR] ${rawMsg}`);
   } finally {
     if (timeoutId !== null) globalThis.clearTimeout(timeoutId);
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
@@ -995,15 +1022,37 @@ function resolveMongoEndpoint(rawPath: string): ResolvedMongoEndpoint {
 }
 
 async function parseErrorFromResponse(res: Response, fallbackMsg: string): Promise<string> {
+  let detail = '';
+  let fbCode = '';
+  let statusNum = res.status;
   try {
-    const json = (await res.json()) as { error?: string };
-    if (json && typeof json.error === 'string' && json.error.trim()) {
-      return json.error.trim();
+    const text = await res.text();
+    if (text) {
+      try {
+        const json = JSON.parse(text) as {
+          error?: string;
+          code?: string;
+          firebaseCode?: string;
+          httpStatus?: number;
+        };
+        if (typeof json.httpStatus === 'number' && json.httpStatus > 0) {
+          statusNum = json.httpStatus;
+        }
+        fbCode = String(json.firebaseCode || json.code || '').trim();
+        detail = typeof json.error === 'string' ? json.error.trim() : '';
+      } catch {
+        detail = text.slice(0, 220).trim();
+      }
     }
   } catch {
-    // ignore JSON parse error
+    // ignore body read error
   }
-  return `${fallbackMsg} (${res.status})`;
+  if (detail && /^\[HTTP\s+\d+\]/i.test(detail)) {
+    return detail;
+  }
+  const codePart = fbCode ? ` [Firebase: ${fbCode}]` : '';
+  const bodyPart = detail || res.statusText || fallbackMsg;
+  return `[HTTP ${statusNum}]${codePart} ${bodyPart}`;
 }
 
 async function mongoGet<T>(
@@ -1018,7 +1067,7 @@ async function mongoGet<T>(
     options?.signal
   );
   if (!res.ok) {
-    throw new Error(await parseErrorFromResponse(res, 'MongoDB GET failed'));
+    throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB GET failed'));
   }
   const json = (await res.json()) as { exists?: boolean; data?: T | null };
   if (endpoint.unwrapDoc) {
@@ -1049,7 +1098,7 @@ async function mongoPut<T>(path: string, data: T): Promise<T> {
       DB_DEFAULT_TIMEOUT_MS
     );
     if (!res.ok) {
-      throw new Error(await parseErrorFromResponse(res, 'MongoDB PUT failed'));
+      throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB PUT failed'));
     }
     return data;
   } finally {
@@ -1071,7 +1120,7 @@ async function mongoPatch(path: string, data: Record<string, unknown>): Promise<
       DB_DEFAULT_TIMEOUT_MS
     );
     if (!res.ok) {
-      throw new Error(await parseErrorFromResponse(res, 'MongoDB PATCH failed'));
+      throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB PATCH failed'));
     }
   } finally {
     endUrgentMutation();
@@ -1088,7 +1137,7 @@ async function mongoDelete(path: string): Promise<void> {
       DB_DEFAULT_TIMEOUT_MS
     );
     if (!res.ok) {
-      throw new Error(await parseErrorFromResponse(res, 'MongoDB DELETE failed'));
+      throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB DELETE failed'));
     }
   } finally {
     endUrgentMutation();
@@ -2979,7 +3028,7 @@ async function fetchMongoSnapshot(
   );
   if (!res.ok) {
     throw new Error(
-      await parseErrorFromResponse(res, 'Failed to read from MongoDB Atlas ("UnlimitedPay")')
+      await parseErrorFromResponse(res, 'Failed to read from Firebase Realtime Database')
     );
   }
   return (await res.json()) as MongoSnapshotResponse;
@@ -3595,9 +3644,13 @@ export interface AdminDebugCounts {
   mode?: string;
   dbName: string;
   database?: string;
+  databaseUrl?: string;
+  prefix?: string;
   collections: string[];
   counts: Record<string, number>;
   recordCounts: Record<string, number>;
+  httpStatus?: number;
+  firebaseCode?: string | null;
   error?: string | null;
 }
 
@@ -3612,10 +3665,38 @@ export async function fetchAdminDebugCounts(): Promise<AdminDebugCounts | null> 
       { method: 'GET', cache: 'no-store', headers },
       DB_PREFETCH_TIMEOUT_MS
     );
-    if (!res.ok) return null;
-    return (await res.json()) as AdminDebugCounts;
-  } catch {
+    const text = await res.text();
+    if (text) {
+      try {
+        return JSON.parse(text) as AdminDebugCounts;
+      } catch {
+        // non-JSON response body
+      }
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        dbName: 'Firebase Realtime Database',
+        collections: [],
+        counts: {},
+        recordCounts: {},
+        httpStatus: res.status,
+        firebaseCode: `HTTP_${res.status}`,
+        error: `[HTTP ${res.status}] ${res.statusText || 'Firebase RTDB diagnostic check failed'}`,
+      };
+    }
     return null;
+  } catch (err) {
+    return {
+      ok: false,
+      dbName: 'Firebase Realtime Database',
+      collections: [],
+      counts: {},
+      recordCounts: {},
+      httpStatus: 0,
+      firebaseCode: 'NETWORK_ERROR',
+      error: err instanceof Error ? err.message : '[HTTP 0] [Firebase: NETWORK_ERROR] Failed to reach /api/debug/counts',
+    };
   }
 }
 
@@ -3836,7 +3917,7 @@ async function appendBalanceRecord(
     updatedAt: rec.updatedAt || rec.createdAt,
   };
   await Promise.all([
-    mongoPut(`balance_records/${key}/${enriched.id}`, enriched).catch(() => null),
+    mongoPut(`balance_records/${key}/${enriched.id}`, enriched),
     mongoPut(`transactions/${enriched.id}`, enriched).catch(() => null),
   ]);
   const updatedCache = readLocalCache();
@@ -5822,7 +5903,7 @@ async function applyAutoSellSuccessState(
             status: 'completed',
             active: false,
             completedAt: now,
-          }).catch(() => null)
+          })
         : Promise.resolve(null);
 
     const [, , ...rawMaps] = await Promise.all([
@@ -7256,7 +7337,7 @@ export async function approveDepositRequest(depositId: string): Promise<void> {
             status: 'completed',
             active: false,
             completedAt: now,
-          }).catch(() => null)
+          })
       : Promise.resolve(null);
 
     // Execute ALL MongoDB writes in a single parallel batch
