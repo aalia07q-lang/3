@@ -1,0 +1,6 @@
+{
+  "name": "Unlimited Pay",
+  "description": "PKR and BEP-20 USDT wallet settlement platform with live MongoDB Atlas synchronization and Admin Control Console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

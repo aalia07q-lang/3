@@ -1,0 +1,6 @@
+{
+  "name": "Unlimited Pay",
+  "description": "P2P USDT (BEP-20) wallet and trading platform with live Firebase Realtime Database synchronization and Admin Control Console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
