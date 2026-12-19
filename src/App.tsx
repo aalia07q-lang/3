@@ -326,7 +326,7 @@ function CustomerApp({ onAdminLogin }: CustomerAppProps) {
       void processSilentAutoSellSchedule(sessionPhone);
     };
     runTick();
-    const timer = window.setInterval(runTick, 25000);
+    const timer = window.setInterval(runTick, 60_000);
     return () => window.clearInterval(timer);
   }, [
     sessionPhone,
@@ -338,7 +338,7 @@ function CustomerApp({ onAdminLogin }: CustomerAppProps) {
     settings.maintenanceMode,
   ]);
 
-  // Live user presence heartbeat (marks user Online while active, Offline on sign out or inactivity)
+  // Live user presence heartbeat (direct RTDB PATCH ~80B, 90s interval inside 150s online window)
   useEffect(() => {
     if (!sessionPhone || !currentUser || isUserBlocked(currentUser)) return;
     const ping = () => {
@@ -346,7 +346,7 @@ function CustomerApp({ onAdminLogin }: CustomerAppProps) {
       void updateUserPresenceHeartbeat(sessionPhone, true);
     };
     ping();
-    const interval = window.setInterval(ping, 60_000);
+    const interval = window.setInterval(ping, 90_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         void updateUserPresenceHeartbeat(sessionPhone, true);

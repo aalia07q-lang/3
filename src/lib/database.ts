@@ -41,6 +41,32 @@ import {
   type UserEditLog,
   type UserProfile,
 } from '../types';
+import {
+  checkDuplicateScreenshotDirect,
+  CLIENT_RTDB_COLLECTIONS,
+  ClientRtdbError,
+  compactInlineMediaInMap,
+  DEFAULT_FIREBASE_DATABASE_URL as RTDB_CLIENT_DEFAULT_URL,
+  fetchDeferredMediaDirect,
+  findRtdbDocByIdOrFallbackDirect,
+  getCachedClientRtdbPrefix,
+  getClientFirebaseDatabaseUrl as getRtdbClientUrl,
+  getClientRtdbDebugCounts,
+  isValidFirebaseRtdbUrl,
+  normalizeRtdbMap,
+  readAllBalanceRecordsDirect,
+  readBalanceRecordsForPhoneDirect,
+  readMergedSettingsDirect,
+  resolveClientRtdbPrefix,
+  rtdbClientDelete,
+  rtdbClientGet,
+  rtdbClientPatch,
+  rtdbClientPut,
+  rtdbClientShallow,
+  storeProofMediaSeparately,
+  writeBalanceRecordForPhoneDirect,
+  writeMergedSettingsDirect,
+} from './firebaseRtdbClient';
 
 const LOCAL_CACHE_KEY = 'unlimitedpay_rtdb_ui_cache_v1';
 
@@ -738,10 +764,17 @@ export function normalizeSettings(raw: unknown): AppSettings {
   };
 }
 
-// ---- Direct Firebase Realtime Database API Transport (/api/db/* -> FIREBASE_DATABASE_URL) ----
-const DB_DEFAULT_TIMEOUT_MS = 12_000;
+// ---- Direct Firebase Realtime Database Transport (bypasses Vercel /api/* origin proxies) ----
+export const DEFAULT_FIREBASE_DATABASE_URL = RTDB_CLIENT_DEFAULT_URL;
+
+export function getClientFirebaseDatabaseUrl(): string {
+  return getRtdbClientUrl();
+}
+
+const DB_DEFAULT_TIMEOUT_MS = 7_500;
 const DB_PREFETCH_TIMEOUT_MS = 6_000;
-const DB_BULK_TIMEOUT_MS = 22_000;
+const DB_BULK_TIMEOUT_MS = 8_000;
+const TRANSIENT_RETRY_STATUSES = new Set([502, 503, 504]);
 
 const API_BASE_URL = String(
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env
@@ -754,6 +787,25 @@ export function apiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+export class DatabaseRequestError extends Error {
+  status: number;
+  code: string;
+  endpoint: string;
+
+  constructor(params: {
+    status: number;
+    code: string;
+    endpoint: string;
+    message: string;
+  }) {
+    super(params.message);
+    this.name = 'DatabaseRequestError';
+    this.status = params.status;
+    this.code = params.code;
+    this.endpoint = params.endpoint;
+  }
 }
 
 export interface DbConfigStatus {
@@ -771,34 +823,51 @@ export interface DbConfigStatus {
 }
 
 export async function fetchDbConfigStatus(): Promise<DbConfigStatus | null> {
+  const dbUrl = getClientFirebaseDatabaseUrl();
+  const validFormat = isValidFirebaseRtdbUrl(dbUrl);
+  if (!validFormat) {
+    return {
+      configured: false,
+      uriPresent: Boolean(dbUrl),
+      previewFallback: false,
+      mode: 'unconfigured',
+      validFormat: false,
+      database: dbUrl || 'Firebase Realtime Database',
+      databaseUrl: dbUrl,
+      prefix: getCachedClientRtdbPrefix(),
+      collections: [],
+      missingEnv: dbUrl ? [] : ['VITE_FIREBASE_DATABASE_URL'],
+      issue: `Invalid Firebase Realtime Database URL "${dbUrl}".`,
+    };
+  }
   try {
-    const res = await fetchWithTimeout(
-      '/api/config/status',
-      { method: 'GET', cache: 'no-store' },
-      DB_PREFETCH_TIMEOUT_MS
-    );
-    if (!res.ok) {
-      const errMsg = await parseErrorFromResponse(res, 'Firebase config check failed');
-      return {
-        configured: false,
-        validFormat: false,
-        mode: 'unconfigured',
-        database: 'Firebase Realtime Database',
-        collections: [],
-        missingEnv: [],
-        issue: errMsg,
-      };
-    }
-    return (await res.json()) as DbConfigStatus;
+    const prefix = await resolveClientRtdbPrefix(false);
+    return {
+      configured: true,
+      uriPresent: true,
+      previewFallback: false,
+      mode: 'firebase-rtdb',
+      validFormat: true,
+      database: dbUrl,
+      databaseUrl: dbUrl,
+      prefix,
+      collections: [...CLIENT_RTDB_COLLECTIONS],
+      missingEnv: [],
+      issue: null,
+    };
   } catch (err) {
     return {
       configured: false,
-      validFormat: false,
+      uriPresent: true,
+      previewFallback: false,
       mode: 'unconfigured',
-      database: 'Firebase Realtime Database',
+      validFormat: true,
+      database: dbUrl,
+      databaseUrl: dbUrl,
+      prefix: getCachedClientRtdbPrefix(),
       collections: [],
       missingEnv: [],
-      issue: err instanceof Error ? err.message : 'Unable to reach /api/config/status.',
+      issue: err instanceof Error ? err.message : 'Unable to reach Firebase Realtime Database.',
     };
   }
 }
@@ -829,48 +898,86 @@ function endUrgentMutation(): void {
   lastMutationAt = Date.now();
 }
 
+function sleepClientMs(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs = DB_DEFAULT_TIMEOUT_MS,
   externalSignal?: AbortSignal
 ): Promise<Response> {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeoutId =
-    typeof globalThis !== 'undefined' && typeof globalThis.setTimeout === 'function'
-      ? globalThis.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, timeoutMs)
-      : null;
+  const targetUrl = apiUrl(url);
+  const clampedTimeout = Math.min(8_000, Math.max(3_000, timeoutMs));
 
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      if (timeoutId !== null) globalThis.clearTimeout(timeoutId);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (externalSignal?.aborted) {
       throw new Error('Request cancelled');
     }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutId =
+      typeof globalThis !== 'undefined' && typeof globalThis.setTimeout === 'function'
+        ? globalThis.setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, clampedTimeout)
+        : null;
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const res = await fetch(targetUrl, { ...init, signal: controller.signal });
+      if (attempt === 0 && TRANSIENT_RETRY_STATUSES.has(res.status) && !externalSignal?.aborted) {
+        await sleepClientMs(250);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      if (externalSignal?.aborted) {
+        throw new Error('Request cancelled');
+      }
+      if (attempt === 0) {
+        await sleepClientMs(250);
+        continue;
+      }
+      if (timedOut) {
+        throw new DatabaseRequestError({
+          status: 504,
+          code: 'NETWORK_TIMEOUT',
+          endpoint: url,
+          message: `[HTTP 504] [Firebase: NETWORK_TIMEOUT] Firebase Realtime Database request timed out after ${clampedTimeout}ms (endpoint: ${url})`,
+        });
+      }
+      if (err instanceof DatabaseRequestError) {
+        throw err;
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err || 'Network request failed');
+      throw new DatabaseRequestError({
+        status: 0,
+        code: 'NETWORK_ERROR',
+        endpoint: url,
+        message: /^\[HTTP\s+\d+\]/i.test(rawMsg)
+          ? rawMsg
+          : `[HTTP 0] [Firebase: NETWORK_ERROR] ${rawMsg} (endpoint: ${url})`,
+      });
+    } finally {
+      if (timeoutId !== null) globalThis.clearTimeout(timeoutId);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
-  try {
-    return await fetch(apiUrl(url), { ...init, signal: controller.signal });
-  } catch (err) {
-    if (timedOut) {
-      throw new Error(
-        '[HTTP 504] [Firebase: NETWORK_TIMEOUT] Firebase Realtime Database request timed out. Please check your connection and try again.'
-      );
-    }
-    const rawMsg = err instanceof Error ? err.message : String(err || 'Network request failed');
-    if (/^\[HTTP\s+\d+\]/i.test(rawMsg)) {
-      throw err;
-    }
-    throw new Error(`[HTTP 0] [Firebase: NETWORK_ERROR] ${rawMsg}`);
-  } finally {
-    if (timeoutId !== null) globalThis.clearTimeout(timeoutId);
-    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
-  }
+  throw new DatabaseRequestError({
+    status: 504,
+    code: 'NETWORK_TIMEOUT',
+    endpoint: url,
+    message: `[HTTP 504] [Firebase: NETWORK_TIMEOUT] Firebase Realtime Database request exhausted retries (endpoint: ${url})`,
+  });
 }
 
 function resolveCollectionAlias(col: string): string {
@@ -920,126 +1027,44 @@ function resolveTargetDbPath(rawPath: string): string {
   return pathPart;
 }
 
-interface ResolvedMongoEndpoint {
-  url: string;
-  unwrapDoc: boolean;
-  unwrapCollection: boolean;
-}
-
-function resolveMongoEndpoint(rawPath: string): ResolvedMongoEndpoint {
-  const clean = resolveTargetDbPath(rawPath);
-  const segs = clean.split('/').filter(Boolean);
-
-  if (segs.length === 0 || segs[0] === 'app_settings' || segs[0] === 'settings') {
-    if (segs.length >= 2) {
-      return {
-        url: `/api/db/settings/${encodeURIComponent(segs[1])}`,
-        unwrapDoc: true,
-        unwrapCollection: false,
-      };
-    }
-    return { url: '/api/db/settings', unwrapDoc: true, unwrapCollection: false };
-  }
-
-  const root = segs[0];
-
-  if (root === 'used_payment_screenshots' || root === 'payment_screenshots') {
-    if (segs.length >= 2) {
-      return {
-        url: `/api/db/screenshots/${encodeURIComponent(segs[1])}`,
-        unwrapDoc: true,
-        unwrapCollection: false,
-      };
-    }
-    return {
-      url: '/api/db/collection/payment_screenshots',
-      unwrapDoc: false,
-      unwrapCollection: true,
-    };
-  }
-
-  if (root === 'balance_records' || root === 'balanceRecords') {
-    if (segs.length >= 3) {
-      return {
-        url: `/api/db/balance-records/${encodeURIComponent(segs[1])}/${encodeURIComponent(segs[2])}`,
-        unwrapDoc: true,
-        unwrapCollection: false,
-      };
-    }
-    if (segs.length === 2) {
-      return {
-        url: `/api/db/balance-records/${encodeURIComponent(segs[1])}`,
-        unwrapDoc: false,
-        unwrapCollection: true,
-      };
-    }
-    return {
-      url: `/api/db/collection/${encodeURIComponent(root)}`,
-      unwrapDoc: false,
-      unwrapCollection: true,
-    };
-  }
-
-  if (root === 'user_daily_tasks' && segs.length >= 3) {
-    return {
-      url: `/api/db/doc/user_daily_tasks/${encodeURIComponent(segs[1])}/field/tasks/${encodeURIComponent(segs[2])}`,
-      unwrapDoc: true,
-      unwrapCollection: false,
-    };
-  }
-
-  if ((root === 'users' || root === 'Users') && segs.length >= 4) {
-    return {
-      url: `/api/db/doc/users/${encodeURIComponent(segs[1])}/field/${encodeURIComponent(segs[2])}/${encodeURIComponent(segs[3])}`,
-      unwrapDoc: true,
-      unwrapCollection: false,
-    };
-  }
-
-  if (/^user_/i.test(root)) {
-    const cleanId = segs[1] || root.replace(/^user_/i, '');
-    return {
-      url: `/api/db/doc/users/${encodeURIComponent(cleanId)}`,
-      unwrapDoc: true,
-      unwrapCollection: false,
-    };
-  }
-
-  const col = resolveCollectionAlias(root);
-  if (segs.length >= 2) {
-    return {
-      url: `/api/db/doc/${encodeURIComponent(col)}/${encodeURIComponent(segs[1])}`,
-      unwrapDoc: true,
-      unwrapCollection: false,
-    };
-  }
-
-  return {
-    url: `/api/db/collection/${encodeURIComponent(col)}`,
-    unwrapDoc: false,
-    unwrapCollection: true,
-  };
-}
-
-async function parseErrorFromResponse(res: Response, fallbackMsg: string): Promise<string> {
+async function parseDatabaseRequestError(
+  res: Response,
+  fallbackMsg: string,
+  requestEndpoint = ''
+): Promise<DatabaseRequestError> {
   let detail = '';
   let fbCode = '';
   let statusNum = res.status;
+  let endpoint = requestEndpoint;
   try {
     const text = await res.text();
     if (text) {
       try {
         const json = JSON.parse(text) as {
-          error?: string;
+          status?: number;
+          httpStatus?: number;
           code?: string;
           firebaseCode?: string;
-          httpStatus?: number;
+          endpoint?: string;
+          message?: string;
+          error?: string;
         };
-        if (typeof json.httpStatus === 'number' && json.httpStatus > 0) {
+        if (typeof json.status === 'number' && json.status > 0) {
+          statusNum = json.status;
+        } else if (typeof json.httpStatus === 'number' && json.httpStatus > 0) {
           statusNum = json.httpStatus;
         }
-        fbCode = String(json.firebaseCode || json.code || '').trim();
-        detail = typeof json.error === 'string' ? json.error.trim() : '';
+        fbCode = String(json.code || json.firebaseCode || '').trim();
+        if (typeof json.endpoint === 'string' && json.endpoint.trim()) {
+          endpoint = json.endpoint.trim();
+        }
+        const rawMsg =
+          typeof json.message === 'string' && json.message.trim()
+            ? json.message.trim()
+            : typeof json.error === 'string'
+            ? json.error.trim()
+            : '';
+        detail = rawMsg;
       } catch {
         detail = text.slice(0, 220).trim();
       }
@@ -1047,98 +1072,304 @@ async function parseErrorFromResponse(res: Response, fallbackMsg: string): Promi
   } catch {
     // ignore body read error
   }
-  if (detail && /^\[HTTP\s+\d+\]/i.test(detail)) {
-    return detail;
+  const code = fbCode || `HTTP_${statusNum}`;
+  const formatted =
+    detail && /^\[HTTP\s+\d+\]/i.test(detail)
+      ? detail
+      : `[HTTP ${statusNum}] [Firebase: ${code}] ${detail || res.statusText || fallbackMsg}${
+          endpoint ? ` (endpoint: ${endpoint})` : ''
+        }`;
+  return new DatabaseRequestError({
+    status: statusNum,
+    code,
+    endpoint,
+    message: formatted,
+  });
+}
+
+function wrapRtdbClientError(err: unknown, fallbackEndpoint: string): Error {
+  if (err instanceof DatabaseRequestError) return err;
+  if (err instanceof ClientRtdbError) {
+    return new DatabaseRequestError({
+      status: err.status,
+      code: err.code,
+      endpoint: err.endpoint || fallbackEndpoint,
+      message: err.message,
+    });
   }
-  const codePart = fbCode ? ` [Firebase: ${fbCode}]` : '';
-  const bodyPart = detail || res.statusText || fallbackMsg;
-  return `[HTTP ${statusNum}]${codePart} ${bodyPart}`;
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Database error');
+  return new DatabaseRequestError({
+    status: 0,
+    code: 'NETWORK_ERROR',
+    endpoint: fallbackEndpoint,
+    message: rawMsg,
+  });
+}
+
+function parseLogicalDbPath(rawPath: string): {
+  clean: string;
+  segs: string[];
+} {
+  const clean = resolveTargetDbPath(rawPath);
+  return { clean, segs: clean.split('/').filter(Boolean) };
 }
 
 async function mongoGet<T>(
   path: string,
   options?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<T | null> {
-  const endpoint = resolveMongoEndpoint(path);
-  const res = await fetchWithTimeout(
-    endpoint.url,
-    { method: 'GET', cache: 'no-store' },
-    options?.timeoutMs ?? DB_DEFAULT_TIMEOUT_MS,
-    options?.signal
-  );
-  if (!res.ok) {
-    throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB GET failed'));
+  const { clean, segs } = parseLogicalDbPath(path);
+  const reqOpts = {
+    timeoutMs: options?.timeoutMs ?? DB_DEFAULT_TIMEOUT_MS,
+    signal: options?.signal,
+  };
+  try {
+    if (segs.length === 0 || segs[0] === 'app_settings' || segs[0] === 'settings') {
+      const merged = await readMergedSettingsDirect(reqOpts);
+      if (segs.length >= 2) {
+        return merged && Object.prototype.hasOwnProperty.call(merged, segs[1])
+          ? (merged[segs[1]] as T)
+          : null;
+      }
+      return (merged as T | null) ?? null;
+    }
+
+    const root = segs[0];
+    if (root === 'used_payment_screenshots' || root === 'payment_screenshots') {
+      if (segs.length >= 2) {
+        const hit = await findRtdbDocByIdOrFallbackDirect('used_payment_screenshots', segs[1], reqOpts);
+        return (hit?.data as T | undefined) ?? null;
+      }
+      const [payRaw, usedRaw] = await Promise.all([
+        rtdbClientGet<unknown>('payment_screenshots', reqOpts),
+        rtdbClientGet<unknown>('used_payment_screenshots', reqOpts),
+      ]);
+      return {
+        ...normalizeRtdbMap(payRaw),
+        ...normalizeRtdbMap(usedRaw),
+      } as T;
+    }
+
+    if (root === 'balance_records' || root === 'balanceRecords') {
+      if (segs.length >= 3) {
+        const recs = await readBalanceRecordsForPhoneDirect(segs[1], reqOpts);
+        return (recs[segs[2]] as T | undefined) ?? null;
+      }
+      if (segs.length === 2) {
+        return (await readBalanceRecordsForPhoneDirect(segs[1], reqOpts)) as T;
+      }
+      return (await readAllBalanceRecordsDirect(reqOpts)) as T;
+    }
+
+    if (root === 'user_daily_tasks' && segs.length >= 3) {
+      return await rtdbClientGet<T>(`user_daily_tasks/${segs[1]}/tasks/${segs[2]}`, reqOpts);
+    }
+
+    if ((root === 'users' || root === 'Users') && segs.length >= 4) {
+      return await rtdbClientGet<T>(`users/${segs[1]}/${segs[2]}/${segs[3]}`, reqOpts);
+    }
+
+    if (/^user_/i.test(root)) {
+      const cleanId = segs[1] || root.replace(/^user_/i, '');
+      const hit = await findRtdbDocByIdOrFallbackDirect('users', cleanId, reqOpts);
+      return (hit?.data as T | undefined) ?? null;
+    }
+
+    const col = resolveCollectionAlias(root);
+    if (segs.length >= 2) {
+      const hit = await findRtdbDocByIdOrFallbackDirect(col, segs[1], reqOpts);
+      return (hit?.data as T | undefined) ?? null;
+    }
+
+    if (col === 'orders') {
+      const [tradeRaw, ordRaw] = await Promise.all([
+        rtdbClientGet<unknown>('tradeOrders', reqOpts),
+        rtdbClientGet<unknown>('orders', reqOpts),
+      ]);
+      return {
+        ...normalizeRtdbMap(tradeRaw),
+        ...normalizeRtdbMap(ordRaw),
+      } as T;
+    }
+
+    const raw = await rtdbClientGet<unknown>(col, reqOpts);
+    return normalizeRtdbMap(raw) as T;
+  } catch (err) {
+    throw wrapRtdbClientError(err, clean);
   }
-  const json = (await res.json()) as { exists?: boolean; data?: T | null };
-  if (endpoint.unwrapDoc) {
-    return json.exists === false ? null : ((json.data ?? null) as T | null);
-  }
-  if (endpoint.unwrapCollection) {
-    return (json.data ?? null) as T | null;
-  }
-  return json as unknown as T;
 }
 
 async function mongoPut<T>(path: string, data: T): Promise<T> {
-  const endpoint = resolveMongoEndpoint(path);
-  const bodyObj =
-    data === null || typeof data !== 'object' || Array.isArray(data)
-      ? { __scalarValue: data }
-      : data;
-
+  const { clean, segs } = parseLogicalDbPath(path);
   beginUrgentMutation();
   try {
-    const res = await fetchWithTimeout(
-      endpoint.url,
-      {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyObj),
-      },
-      DB_DEFAULT_TIMEOUT_MS
-    );
-    if (!res.ok) {
-      throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB PUT failed'));
+    if (segs.length === 0 || segs[0] === 'app_settings' || segs[0] === 'settings') {
+      await writeMergedSettingsDirect('PUT', data, segs[1]);
+      return data;
     }
+
+    const root = segs[0];
+    if (root === 'used_payment_screenshots' || root === 'payment_screenshots') {
+      if (segs.length >= 2) {
+        const obj =
+          data && typeof data === 'object' && !Array.isArray(data)
+            ? { ...(data as Record<string, unknown>), id: (data as Record<string, unknown>).id || segs[1] }
+            : data;
+        await rtdbClientPut(`used_payment_screenshots/${segs[1]}`, obj);
+        return data;
+      }
+      await rtdbClientPut('used_payment_screenshots', data);
+      return data;
+    }
+
+    if (root === 'balance_records' || root === 'balanceRecords') {
+      if (segs.length >= 3) {
+        await writeBalanceRecordForPhoneDirect(
+          segs[1],
+          segs[2],
+          'PUT',
+          (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+        );
+        return data;
+      }
+      if (segs.length === 2) {
+        await rtdbClientPut(`balance_records/${segs[1]}`, data);
+        return data;
+      }
+      await rtdbClientPatch('balance_records', data as Record<string, unknown>);
+      return data;
+    }
+
+    if (root === 'user_daily_tasks' && segs.length >= 3) {
+      await rtdbClientPut(`user_daily_tasks/${segs[1]}/tasks/${segs[2]}`, data);
+      return data;
+    }
+
+    if ((root === 'users' || root === 'Users') && segs.length >= 4) {
+      await rtdbClientPut(`users/${segs[1]}/${segs[2]}/${segs[3]}`, data);
+      return data;
+    }
+
+    if (/^user_/i.test(root)) {
+      const cleanId = segs[1] || root.replace(/^user_/i, '');
+      await rtdbClientPut(`users/${cleanId}`, data);
+      return data;
+    }
+
+    const col = resolveCollectionAlias(root);
+    if (segs.length >= 2) {
+      const matched = await findRtdbDocByIdOrFallbackDirect(col, segs[1]).catch(() => null);
+      const targetCol = matched?.colName || col;
+      const targetKey = matched?.key || segs[1];
+      const payload =
+        data && typeof data === 'object' && !Array.isArray(data)
+          ? { ...(data as Record<string, unknown>), id: (data as Record<string, unknown>).id || targetKey }
+          : data;
+      await rtdbClientPut(`${targetCol}/${targetKey}`, payload);
+      const pairedAutoCol =
+        targetCol === 'auto_sell_orders'
+          ? 'autoSellOrders'
+          : targetCol === 'autoSellOrders'
+          ? 'auto_sell_orders'
+          : null;
+      if (pairedAutoCol) {
+        const exists = await rtdbClientShallow(`${pairedAutoCol}/${targetKey}`).catch(() => null);
+        if (exists) {
+          await rtdbClientPut(`${pairedAutoCol}/${targetKey}`, payload);
+        }
+      }
+      return data;
+    }
+
+    await rtdbClientPatch(col, data as Record<string, unknown>);
     return data;
+  } catch (err) {
+    throw wrapRtdbClientError(err, clean);
   } finally {
     endUrgentMutation();
   }
 }
 
 async function mongoPatch(path: string, data: Record<string, unknown>): Promise<void> {
-  const endpoint = resolveMongoEndpoint(path);
+  const { clean, segs } = parseLogicalDbPath(path);
   beginUrgentMutation();
   try {
-    const res = await fetchWithTimeout(
-      endpoint.url,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      },
-      DB_DEFAULT_TIMEOUT_MS
-    );
-    if (!res.ok) {
-      throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB PATCH failed'));
+    if (segs.length === 0 || segs[0] === 'app_settings' || segs[0] === 'settings') {
+      await writeMergedSettingsDirect('PATCH', data, segs[1]);
+      return;
     }
+
+    const root = segs[0];
+    if (root === 'used_payment_screenshots' || root === 'payment_screenshots') {
+      if (segs.length >= 2) {
+        await rtdbClientPatch(`used_payment_screenshots/${segs[1]}`, data);
+        return;
+      }
+      await rtdbClientPatch('used_payment_screenshots', data);
+      return;
+    }
+
+    if (root === 'balance_records' || root === 'balanceRecords') {
+      if (segs.length >= 3) {
+        await writeBalanceRecordForPhoneDirect(segs[1], segs[2], 'PATCH', data);
+        return;
+      }
+      await rtdbClientPatch(clean, data);
+      return;
+    }
+
+    if (/^user_/i.test(root)) {
+      const cleanId = segs[1] || root.replace(/^user_/i, '');
+      await rtdbClientPatch(`users/${cleanId}`, data);
+      return;
+    }
+
+    const col = resolveCollectionAlias(root);
+    if (segs.length >= 2) {
+      const matched = await findRtdbDocByIdOrFallbackDirect(col, segs[1]).catch(() => null);
+      const targetCol = matched?.colName || col;
+      const targetKey = matched?.key || segs[1];
+      await rtdbClientPatch(`${targetCol}/${targetKey}`, data);
+      const pairedAutoCol =
+        targetCol === 'auto_sell_orders'
+          ? 'autoSellOrders'
+          : targetCol === 'autoSellOrders'
+          ? 'auto_sell_orders'
+          : null;
+      if (pairedAutoCol) {
+        const exists = await rtdbClientShallow(`${pairedAutoCol}/${targetKey}`).catch(() => null);
+        if (exists) {
+          await rtdbClientPatch(`${pairedAutoCol}/${targetKey}`, data);
+        }
+      }
+      return;
+    }
+
+    await rtdbClientPatch(col, data);
+  } catch (err) {
+    throw wrapRtdbClientError(err, clean);
   } finally {
     endUrgentMutation();
   }
 }
 
 async function mongoDelete(path: string): Promise<void> {
-  const endpoint = resolveMongoEndpoint(path);
+  const { clean, segs } = parseLogicalDbPath(path);
   beginUrgentMutation();
   try {
-    const res = await fetchWithTimeout(
-      endpoint.url,
-      { method: 'DELETE' },
-      DB_DEFAULT_TIMEOUT_MS
-    );
-    if (!res.ok) {
-      throw new Error(await parseErrorFromResponse(res, 'Firebase RTDB DELETE failed'));
+    const col = resolveCollectionAlias(segs[0] || '');
+    if (segs.length >= 2) {
+      const matched = await findRtdbDocByIdOrFallbackDirect(col, segs[1]).catch(() => null);
+      if (matched) {
+        await rtdbClientDelete(`${matched.colName}/${matched.key}`);
+      } else {
+        await rtdbClientDelete(`${col}/${segs[1]}`);
+      }
+      return;
     }
+    await rtdbClientDelete(clean);
+  } catch (err) {
+    throw wrapRtdbClientError(err, clean);
   } finally {
     endUrgentMutation();
   }
@@ -2505,7 +2736,6 @@ const userEditLogsListeners = new Set<Listener<UserEditLog[]>>();
 const singleUserListeners = new Map<string, Set<Listener<UserProfile | null>>>();
 const balanceRecordListeners = new Map<string, Set<Listener<BalanceRecord[]>>>();
 
-let pollTimer: number | null = null;
 let adminPortalActive = false;
 let lastPolledUsers: UserProfile[] = [];
 const lastSliceSignatures = new Map<string, string>();
@@ -2513,12 +2743,6 @@ const lastHeartbeatAtByPhone = new Map<string, { ts: number; online: boolean }>(
 
 export function setAdminPortalActive(active: boolean): void {
   adminPortalActive = active;
-  if (active && pollTimer !== null && typeof window !== 'undefined') {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  } else if (!active && (settingsListeners.size > 0 || ordersListeners.size > 0)) {
-    startPollingLoop();
-  }
 }
 
 type RefreshSnapshot = {
@@ -2743,22 +2967,14 @@ function findUserEntryByPhone(
   return null;
 }
 
-function startPollingLoop(): void {
-  if (typeof window === 'undefined' || pollTimer !== null || adminPortalActive) return;
-  pollTimer = window.setInterval(() => {
-    if (adminPortalActive) return;
-    if (activeMutationsCount > 0 || Date.now() - lastMutationAt < 3000) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    void syncFromMongoQuietly();
-  }, 25000);
-}
-
+// Aggressive setInterval full-collection polling intentionally removed to eliminate
+// origin/bandwidth transfer. Initial loads, mutations, and explicit pull-to-refresh update state.
 async function syncFromMongoQuietly(): Promise<void> {
   if (adminPortalActive || activeMutationsCount > 0 || Date.now() - lastMutationAt < 3000) return;
   try {
     await refreshLiveAppData(undefined, false);
   } catch {
-    // Preserve last verified MongoDB snapshot on transient background poll failure
+    // Preserve last verified RTDB snapshot on transient failure
   }
 }
 
@@ -2865,7 +3081,8 @@ function hydrateSnapshotCollections(
       const imgUrl = String(
         r.screenshotUrl || r.paymentProofUrl || r.imageUrl || r.proofUrl || r.dataUrl || ''
       ).trim();
-      if (imgUrl) {
+      // Never eagerly register deferred __rtdb_media__ tokens or large blobs into list items
+      if (imgUrl && !imgUrl.startsWith('__rtdb_media__:') && imgUrl.length <= 2048) {
         registerImageKey(key, imgUrl);
         registerImageKey(r.hash, imgUrl);
         registerImageKey(r.rawFileHash, imgUrl);
@@ -3014,24 +3231,88 @@ async function fetchMongoSnapshot(
   reqOpts: { timeoutMs?: number; signal?: AbortSignal },
   options?: { includeDeletedUsers?: boolean; phone?: string }
 ): Promise<MongoSnapshotResponse> {
-  const params = new URLSearchParams();
-  if (options?.includeDeletedUsers) params.set('includeDeletedUsers', 'true');
-  if (options?.phone) params.set('phone', options.phone);
-  const qs = params.toString();
-  const url = qs ? `/api/db/snapshot?${qs}` : '/api/db/snapshot';
+  const phone = options?.phone ? options.phone.trim() : '';
+  const includeDeletedUsers = Boolean(options?.includeDeletedUsers);
+  const fetchOpts = {
+    timeoutMs: reqOpts.timeoutMs ?? DB_BULK_TIMEOUT_MS,
+    signal: reqOpts.signal,
+  };
 
-  const res = await fetchWithTimeout(
-    url,
-    { method: 'GET', cache: 'no-store' },
-    reqOpts.timeoutMs ?? DB_BULK_TIMEOUT_MS,
-    reqOpts.signal
-  );
-  if (!res.ok) {
-    throw new Error(
-      await parseErrorFromResponse(res, 'Failed to read from Firebase Realtime Database')
-    );
+  try {
+    // Directly read from Firebase RTDB (bypasses Vercel /api/db/snapshot completely).
+    // Intentionally NEVER fetches used_payment_screenshots or payment_screenshots in list queries.
+    const [
+      settings,
+      usersRaw,
+      ordersRaw,
+      tradeOrdersRaw,
+      autoSellRaw,
+      autoSellCamelRaw,
+      depositsRaw,
+      deletedUsersRaw,
+      buyCatalogRaw,
+      tutorialsRaw,
+      transactionsRaw,
+      editLogsRaw,
+      sellItemsRaw,
+      balanceRecords,
+      allBalanceRecords,
+    ] = await Promise.all([
+      readMergedSettingsDirect(fetchOpts),
+      rtdbClientGet<unknown>('users', fetchOpts),
+      rtdbClientGet<unknown>('orders', fetchOpts),
+      rtdbClientGet<unknown>('tradeOrders', fetchOpts),
+      rtdbClientGet<unknown>('auto_sell_orders', fetchOpts),
+      rtdbClientGet<unknown>('autoSellOrders', fetchOpts),
+      rtdbClientGet<unknown>('deposits', fetchOpts),
+      includeDeletedUsers ? rtdbClientGet<unknown>('deleted_users', fetchOpts) : Promise.resolve(null),
+      rtdbClientGet<unknown>('buy_orders_catalog', fetchOpts),
+      rtdbClientGet<unknown>('tutorials', fetchOpts),
+      !phone ? rtdbClientGet<unknown>('transactions', fetchOpts) : Promise.resolve(null),
+      !phone ? rtdbClientGet<unknown>('user_edit_logs', fetchOpts) : Promise.resolve(null),
+      rtdbClientGet<unknown>('sell_items', fetchOpts),
+      phone ? readBalanceRecordsForPhoneDirect(phone, fetchOpts) : Promise.resolve(null),
+      !phone ? readAllBalanceRecordsDirect(fetchOpts) : Promise.resolve(null),
+    ]);
+
+    const mergedOrders = {
+      ...normalizeRtdbMap(tradeOrdersRaw),
+      ...normalizeRtdbMap(ordersRaw),
+    };
+
+    // Strip any legacy inline base64 screenshots from list records immediately;
+    // preview modal fetches them strictly on demand via fetchDeferredMediaUrl().
+    return {
+      settings,
+      users: normalizeRtdbMap(usersRaw) as unknown as Record<string, UserProfile>,
+      orders: compactInlineMediaInMap(mergedOrders, 'orders') as unknown as Record<string, TradeOrder>,
+      auto_sell_orders: compactInlineMediaInMap(
+        normalizeRtdbMap(autoSellRaw),
+        'auto_sell_orders'
+      ) as unknown as Record<string, AutoSellOrder>,
+      autoSellOrders: compactInlineMediaInMap(
+        normalizeRtdbMap(autoSellCamelRaw),
+        'autoSellOrders'
+      ) as unknown as Record<string, AutoSellOrder>,
+      deposits: compactInlineMediaInMap(
+        normalizeRtdbMap(depositsRaw),
+        'deposits'
+      ) as unknown as Record<string, DepositRequest>,
+      deleted_users: normalizeRtdbMap(deletedUsersRaw),
+      buy_orders_catalog: compactInlineMediaInMap(
+        normalizeRtdbMap(buyCatalogRaw),
+        'buy_orders_catalog'
+      ) as unknown as Record<string, TradeOrder>,
+      tutorials: normalizeRtdbMap(tutorialsRaw) as unknown as Record<string, Tutorial>,
+      transactions: normalizeRtdbMap(transactionsRaw) as unknown as Record<string, BalanceRecord>,
+      user_edit_logs: normalizeRtdbMap(editLogsRaw) as unknown as Record<string, UserEditLog>,
+      sell_items: normalizeRtdbMap(sellItemsRaw) as unknown as Record<string, SellItem>,
+      balanceRecords: (balanceRecords as Record<string, BalanceRecord> | null) ?? null,
+      allBalanceRecords: (allBalanceRecords as Record<string, BalanceRecord> | null) ?? null,
+    };
+  } catch (err) {
+    throw wrapRtdbClientError(err, 'firebase-rtdb:snapshot');
   }
-  return (await res.json()) as MongoSnapshotResponse;
 }
 
 export async function ensureSeedData(): Promise<void> {
@@ -3210,11 +3491,10 @@ export async function refreshLiveAppData(
   return inFlightRefreshPromise;
 }
 
-// ---- Subscriptions ----
+// ---- Subscriptions (No setInterval full-collection polling!) ----
 export function subscribeSettings(cb: Listener<AppSettings>): () => void {
   settingsListeners.add(cb);
-  if (!adminPortalActive) {
-    startPollingLoop();
+  if (!adminPortalActive && Date.now() - lastRefreshCompletedAt > 15_000) {
     void syncFromMongoQuietly();
   }
   return () => settingsListeners.delete(cb);
@@ -3222,50 +3502,42 @@ export function subscribeSettings(cb: Listener<AppSettings>): () => void {
 
 export function subscribeOrders(cb: Listener<TradeOrder[]>): () => void {
   ordersListeners.add(cb);
-  startPollingLoop();
   return () => ordersListeners.delete(cb);
 }
 
 export function subscribeBuyCatalogOrders(cb: Listener<TradeOrder[]>): () => void {
   buyCatalogListeners.add(cb);
-  startPollingLoop();
   return () => buyCatalogListeners.delete(cb);
 }
 
 export function subscribeTransactions(cb: Listener<BalanceRecord[]>): () => void {
   transactionsListeners.add(cb);
-  startPollingLoop();
   return () => transactionsListeners.delete(cb);
 }
 
 export function subscribeAutoSellOrders(cb: Listener<AutoSellOrder[]>): () => void {
   autoSellListeners.add(cb);
-  startPollingLoop();
   return () => autoSellListeners.delete(cb);
 }
 
 export function subscribeSellItems(cb: Listener<SellItem[]>): () => void {
   sellItemsListeners.add(cb);
-  startPollingLoop();
   return () => sellItemsListeners.delete(cb);
 }
 
 export function subscribeTutorials(cb: Listener<Tutorial[]>): () => void {
   tutorialsListeners.add(cb);
-  startPollingLoop();
   return () => tutorialsListeners.delete(cb);
 }
 
 export function subscribeDeposits(cb: Listener<DepositRequest[]>): () => void {
   depositsListeners.add(cb);
-  startPollingLoop();
   return () => depositsListeners.delete(cb);
 }
 
 export function subscribeAllUsers(cb: Listener<UserProfile[]>): () => void {
   usersListeners.add(cb);
-  startPollingLoop();
-  if (!adminPortalActive && Date.now() - lastRefreshCompletedAt > 8000) {
+  if (!adminPortalActive && Date.now() - lastRefreshCompletedAt > 15_000) {
     void refreshLiveAppData(undefined, false);
   }
   return () => usersListeners.delete(cb);
@@ -3278,9 +3550,8 @@ export function subscribeSingleUser(
   const key = sanitizePhoneKey(phone);
   if (!singleUserListeners.has(key)) singleUserListeners.set(key, new Set());
   singleUserListeners.get(key)!.add(cb);
-  startPollingLoop();
   if (!adminPortalActive) {
-    void refreshLiveAppData(phone, Date.now() - lastRefreshCompletedAt > 10_000);
+    void refreshLiveAppData(phone, Date.now() - lastRefreshCompletedAt > 30_000);
   }
   return () => {
     singleUserListeners.get(key)?.delete(cb);
@@ -3294,7 +3565,6 @@ export function subscribeBalanceRecords(
   const key = sanitizePhoneKey(phone);
   if (!balanceRecordListeners.has(key)) balanceRecordListeners.set(key, new Set());
   balanceRecordListeners.get(key)!.add(cb);
-  startPollingLoop();
   return () => {
     balanceRecordListeners.get(key)?.delete(cb);
   };
@@ -3302,8 +3572,7 @@ export function subscribeBalanceRecords(
 
 export function subscribeUserEditLogs(cb: Listener<UserEditLog[]>): () => void {
   userEditLogsListeners.add(cb);
-  startPollingLoop();
-  if (!adminPortalActive && Date.now() - lastRefreshCompletedAt > 8000) {
+  if (!adminPortalActive && Date.now() - lastRefreshCompletedAt > 15_000) {
     void refreshLiveAppData(undefined, false);
   }
   return () => {
@@ -3615,29 +3884,38 @@ export async function verifyAdminCredentials(
 ): Promise<boolean> {
   const id = identifier.trim();
   if (!id || !password) return false;
-  try {
-    const res = await fetchWithTimeout(
-      '/api/auth/admin',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: id, password }),
-      },
-      DB_PREFETCH_TIMEOUT_MS
-    );
-    if (!res.ok) return false;
-    const data = (await res.json()) as { authorized?: boolean; token?: string };
-    if (data.authorized && data.token) {
-      adminBearerToken = data.token;
+  const looksLikeAdminId = /[a-zA-Z_]/.test(id);
+  const res = await fetchWithTimeout(
+    '/api/auth/admin',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: id, password }),
+    },
+    DB_PREFETCH_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    if (!looksLikeAdminId && res.status === 401) {
+      return false;
     }
-    return Boolean(data.authorized);
-  } catch {
-    return false;
+    throw await parseDatabaseRequestError(
+      res,
+      'Admin authentication failed',
+      '/api/auth/admin'
+    );
   }
+  const data = (await res.json()) as { authorized?: boolean; token?: string };
+  if (data.authorized && data.token) {
+    adminBearerToken = data.token;
+  }
+  return Boolean(data.authorized);
 }
 
 export interface AdminDebugCounts {
   ok: boolean;
+  status?: number;
+  code?: string | null;
+  endpoint?: string;
   uriPresent?: boolean;
   configured?: boolean;
   previewFallback?: boolean;
@@ -3651,53 +3929,17 @@ export interface AdminDebugCounts {
   recordCounts: Record<string, number>;
   httpStatus?: number;
   firebaseCode?: string | null;
+  message?: string | null;
   error?: string | null;
 }
 
 export async function fetchAdminDebugCounts(): Promise<AdminDebugCounts | null> {
-  try {
-    const headers: Record<string, string> = {};
-    if (adminBearerToken) {
-      headers.Authorization = `Bearer ${adminBearerToken}`;
-    }
-    const res = await fetchWithTimeout(
-      '/api/debug/counts',
-      { method: 'GET', cache: 'no-store', headers },
-      DB_PREFETCH_TIMEOUT_MS
-    );
-    const text = await res.text();
-    if (text) {
-      try {
-        return JSON.parse(text) as AdminDebugCounts;
-      } catch {
-        // non-JSON response body
-      }
-    }
-    if (!res.ok) {
-      return {
-        ok: false,
-        dbName: 'Firebase Realtime Database',
-        collections: [],
-        counts: {},
-        recordCounts: {},
-        httpStatus: res.status,
-        firebaseCode: `HTTP_${res.status}`,
-        error: `[HTTP ${res.status}] ${res.statusText || 'Firebase RTDB diagnostic check failed'}`,
-      };
-    }
-    return null;
-  } catch (err) {
-    return {
-      ok: false,
-      dbName: 'Firebase Realtime Database',
-      collections: [],
-      counts: {},
-      recordCounts: {},
-      httpStatus: 0,
-      firebaseCode: 'NETWORK_ERROR',
-      error: err instanceof Error ? err.message : '[HTTP 0] [Firebase: NETWORK_ERROR] Failed to reach /api/debug/counts',
-    };
-  }
+  const res = await getClientRtdbDebugCounts();
+  return {
+    ...res,
+    httpStatus: res.status,
+    firebaseCode: res.code,
+  };
 }
 
 export async function loginCustomer(phone: string, password: string): Promise<UserProfile> {
@@ -4276,23 +4518,12 @@ async function findDuplicateScreenshotMatch(
 ): Promise<{ matchedKey: string; record?: UsedPaymentScreenshotRecord } | null> {
   const cache = readLocalCache();
   try {
-    const res = await fetchWithTimeout(
-      '/api/db/screenshots/check',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keys: fp.allKeys }),
-      },
-      DB_PREFETCH_TIMEOUT_MS
-    );
-    if (res.ok) {
-      const json = (await res.json()) as {
-        matchedKey?: string | null;
-        record?: UsedPaymentScreenshotRecord | null;
+    const hit = await checkDuplicateScreenshotDirect(fp.allKeys);
+    if (hit) {
+      return {
+        matchedKey: hit.matchedKey,
+        record: hit.record as unknown as UsedPaymentScreenshotRecord,
       };
-      if (json.matchedKey && json.record) {
-        return { matchedKey: json.matchedKey, record: json.record };
-      }
     }
   } catch {
     // Fall back to loaded deposit/order records below
@@ -4701,12 +4932,15 @@ export async function submitOrderPaymentProof(input: {
 
   const depId = existingDep?.id || input.order.depositId || `dep-ord-${input.order.id}-${nowMs}`;
 
+  // Store the base64 proof image strictly in payment_proof_media so list queries stay tiny
+  const proofMediaRef = await storeProofMediaSeparately('orders', input.order.id, cleanShot);
+
   const paidOrder: TradeOrder = {
     ...input.order,
     depositId: depId,
     status: 'paid',
     paymentTxId: cleanTxId,
-    paymentProofUrl: cleanShot,
+    paymentProofUrl: proofMediaRef,
     screenshotHash: fp.primaryHash,
     hasCompleteProof: true,
     claimExpiresAt: undefined,
@@ -4721,7 +4955,7 @@ export async function submitOrderPaymentProof(input: {
     await mongoPatch(`auto_sell_orders/${paidOrder.id}`, {
       status: 'paid',
       paymentTxId: cleanTxId,
-      paymentProofUrl: cleanShot,
+      paymentProofUrl: proofMediaRef,
       screenshotHash: fp.primaryHash,
       hasCompleteProof: true,
       claimExpiresAt: null,
@@ -4745,7 +4979,7 @@ export async function submitOrderPaymentProof(input: {
     extraBonusPkr: 0,
     rewardPkr: reward.rewardPkr,
     tid: cleanTxId,
-    screenshotUrl: cleanShot,
+    screenshotUrl: proofMediaRef,
     screenshotHash: fp.primaryHash,
     proofSubmitted: true,
     hasCompleteProof: true,
@@ -4963,10 +5197,11 @@ export async function submitUsdtDepositProof(input: {
   }
 
   const now = new Date(nowMs).toISOString();
+  const proofMediaRef = await storeProofMediaSeparately('deposits', input.depositId, cleanShot);
   const updated: DepositRequest = {
     ...existing,
     tid: cleanTxId,
-    screenshotUrl: cleanShot,
+    screenshotUrl: proofMediaRef,
     screenshotHash: fp.primaryHash,
     proofSubmitted: true,
     hasCompleteProof: true,
@@ -4977,7 +5212,7 @@ export async function submitUsdtDepositProof(input: {
 
   await mongoPatch(`deposits/${input.depositId}`, {
     tid: cleanTxId,
-    screenshotUrl: cleanShot,
+    screenshotUrl: proofMediaRef,
     screenshotHash: fp.primaryHash,
     proofSubmitted: true,
     hasCompleteProof: true,
@@ -9712,6 +9947,10 @@ export async function fetchAllEntitiesIncludingDeleted(options?: {
 
 export function getCachedUsersSnapshot(): UserProfile[] {
   return lastPolledUsers.length ? lastPolledUsers : Object.values(readLocalCache().users);
+}
+
+export async function fetchDeferredMediaUrl(mediaToken: string): Promise<string> {
+  return fetchDeferredMediaDirect(mediaToken);
 }
 
 // ---- Image Compression Utility for Payment Screenshots & Hero Image Upload ----

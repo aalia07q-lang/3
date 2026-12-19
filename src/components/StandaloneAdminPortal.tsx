@@ -87,6 +87,7 @@ import {
   fetchAdminDebugCounts,
   fetchAllEntitiesIncludingDeleted,
   fetchDbConfigStatus,
+  fetchDeferredMediaUrl,
   formatRemainingMmSs,
   formatTimestamp,
   getCachedEntitiesIncludingDeleted,
@@ -8146,7 +8147,47 @@ export function StandaloneAdminPortal({
   const [debugCounts, setDebugCounts] = useState<AdminDebugCounts | null>(null);
   const [presenceNowMs, setPresenceNowMs] = useState(() => Date.now());
   const [previewImg, setPreviewImg] = useState<string | null>(null);
+  const [resolvedPreviewImg, setResolvedPreviewImg] = useState<string | null>(null);
+  const [previewImgLoading, setPreviewImgLoading] = useState(false);
+  const [previewImgError, setPreviewImgError] = useState<string | null>(null);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    if (!previewImg) {
+      setResolvedPreviewImg(null);
+      setPreviewImgLoading(false);
+      setPreviewImgError(null);
+      return;
+    }
+    if (!previewImg.startsWith('__rtdb_media__:')) {
+      setResolvedPreviewImg(previewImg);
+      setPreviewImgLoading(false);
+      setPreviewImgError(null);
+      return;
+    }
+    let cancelled = false;
+    setResolvedPreviewImg(null);
+    setPreviewImgLoading(true);
+    setPreviewImgError(null);
+    void fetchDeferredMediaUrl(previewImg)
+      .then((url) => {
+        if (!cancelled) {
+          setResolvedPreviewImg(url);
+          setPreviewImgLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPreviewImgError(
+            err instanceof Error ? err.message : 'Failed to load payment screenshot.'
+          );
+          setPreviewImgLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewImg]);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -8250,19 +8291,16 @@ export function StandaloneAdminPortal({
       if (counts) setDebugCounts(counts);
     });
     void loadAllFromRtdb(false);
-    const liveSyncTimer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void loadAllFromRtdb(true);
-    }, 30_000);
+    // Removed 30s full-database setInterval polling to minimize bandwidth/origin transfer.
+    // Admin updates immediately via local cache sync after mutations and manual Refresh.
     const presenceTimer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setPresenceNowMs(Date.now());
-    }, 20_000);
+    }, 30_000);
     return () => {
       setAdminPortalActive(false);
       unsub();
       unsubActor();
-      window.clearInterval(liveSyncTimer);
       window.clearInterval(presenceTimer);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
@@ -8761,11 +8799,21 @@ export function StandaloneAdminPortal({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <img
-              src={previewImg}
-              alt="Deposit payment proof"
-              className="w-full max-h-[70vh] object-contain rounded-2xl border border-[#f2e4e7]"
-            />
+            {previewImgLoading ? (
+              <div className="py-16 text-center text-xs font-medium text-[#6f5860]">
+                Loading payment screenshot from Firebase RTDB...
+              </div>
+            ) : previewImgError ? (
+              <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-6 text-center text-xs font-semibold text-rose-700 break-words">
+                {previewImgError}
+              </div>
+            ) : resolvedPreviewImg ? (
+              <img
+                src={resolvedPreviewImg}
+                alt="Deposit payment proof"
+                className="w-full max-h-[70vh] object-contain rounded-2xl border border-[#f2e4e7]"
+              />
+            ) : null}
           </div>
         </div>
       )}

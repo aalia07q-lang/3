@@ -13,7 +13,9 @@ export function cleanEnvValue(raw: string | undefined): string {
 }
 
 export function getFirebaseDatabaseUrl(): string {
-  const configured = cleanEnvValue(process.env.FIREBASE_DATABASE_URL);
+  const configured =
+    cleanEnvValue(process.env.FIREBASE_DATABASE_URL) ||
+    cleanEnvValue(process.env.VITE_FIREBASE_DATABASE_URL);
   const resolved = configured || DEFAULT_FIREBASE_DATABASE_URL;
   return resolved.replace(/\/+$/, '');
 }
@@ -64,6 +66,7 @@ export const ALLOWED_COLLECTIONS = new Set<string>([
   'user_edit_logs',
   'sell_items',
   'user_daily_tasks',
+  'payment_proof_media',
 ]);
 
 export interface FirebaseConfigStatus {
@@ -134,9 +137,11 @@ export function classifyFirebaseErrorCode(httpStatus: number, rawMessage: string
 }
 
 export class FirebaseRtdbError extends Error {
+  status: number;
   httpStatus: number;
   firebaseCode: string;
   databaseUrl: string;
+  endpoint: string;
   path: string;
   rawMessage: string;
 
@@ -144,40 +149,55 @@ export class FirebaseRtdbError extends Error {
     httpStatus: number;
     firebaseCode: string;
     databaseUrl: string;
+    endpoint?: string;
     path: string;
     rawMessage: string;
   }) {
     const cleanPath = params.path ? `/${params.path.replace(/^\/+/, '')}` : '/';
-    const formatted = `[HTTP ${params.httpStatus}] [Firebase: ${params.firebaseCode}] ${params.rawMessage} (path: ${cleanPath})`;
+    const cleanBase = params.databaseUrl.replace(/\/+$/, '');
+    const safeEndpoint = redactUrlSecrets(
+      params.endpoint ||
+        (cleanPath === '/' ? `${cleanBase}/.json` : `${cleanBase}${cleanPath}.json`)
+    );
+    const formatted = `[HTTP ${params.httpStatus}] [Firebase: ${params.firebaseCode}] ${params.rawMessage} (endpoint: ${safeEndpoint})`;
     super(formatted);
     this.name = 'FirebaseRtdbError';
+    this.status = params.httpStatus;
     this.httpStatus = params.httpStatus;
     this.firebaseCode = params.firebaseCode;
-    this.databaseUrl = params.databaseUrl;
+    this.databaseUrl = cleanBase;
+    this.endpoint = safeEndpoint;
     this.path = cleanPath;
     this.rawMessage = params.rawMessage;
   }
 
   toResponseBody(): {
-    error: string;
+    status: number;
+    httpStatus: number;
     code: string;
     firebaseCode: string;
-    httpStatus: number;
+    endpoint: string;
     databaseUrl: string;
     path: string;
+    message: string;
+    error: string;
   } {
     return {
-      error: this.message,
+      status: this.httpStatus,
+      httpStatus: this.httpStatus,
       code: this.firebaseCode,
       firebaseCode: this.firebaseCode,
-      httpStatus: this.httpStatus,
+      endpoint: this.endpoint,
       databaseUrl: this.databaseUrl,
       path: this.path,
+      message: this.message,
+      error: this.message,
     };
   }
 }
 
 export class BadRequestError extends Error {
+  status = 400;
   httpStatus = 400;
   firebaseCode = 'BAD_REQUEST';
   constructor(message: string) {
@@ -304,6 +324,19 @@ export function getFirebaseConfigStatus(): FirebaseConfigStatus {
   };
 }
 
+const DEFAULT_RTDB_TIMEOUT_MS = 7_500;
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sanitizeEndpointForDisplay(urlObj: URL): string {
+  const copy = new URL(urlObj.toString());
+  copy.searchParams.delete('auth');
+  return copy.toString();
+}
+
 export async function rawRtdbFetch<T>(
   method: 'GET' | 'PUT' | 'PATCH' | 'DELETE',
   fullRelPath: string,
@@ -331,66 +364,96 @@ export async function rawRtdbFetch<T>(
     targetUrl.searchParams.set('shallow', 'true');
   }
 
-  const timeoutMs = options?.timeoutMs ?? (method === 'GET' ? 16_000 : 12_000);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const safeEndpoint = sanitizeEndpointForDisplay(targetUrl);
+  const timeoutMs = Math.min(8_000, Math.max(3_000, options?.timeoutMs ?? DEFAULT_RTDB_TIMEOUT_MS));
+  const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
 
-  let res: Response;
-  try {
-    res = await fetch(targetUrl.toString(), {
-      method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
-  } catch (err) {
-    clearTimeout(timer);
-    const errAny = err as { name?: string; code?: string; cause?: { code?: string }; message?: string };
-    const isAbort = errAny?.name === 'AbortError';
-    const sysCode = errAny?.cause?.code || errAny?.code || (isAbort ? 'NETWORK_TIMEOUT' : 'NETWORK_ERROR');
-    const rawMsg = isAbort
-      ? `Request to Firebase Realtime Database timed out after ${timeoutMs}ms`
-      : redactUrlSecrets(errAny?.message || 'Network error reaching Firebase Realtime Database');
-    throw new FirebaseRtdbError({
-      httpStatus: isAbort ? 504 : 502,
-      firebaseCode: String(sysCode),
-      databaseUrl: baseUrl,
-      path: fullRelPath,
-      rawMessage: rawMsg,
-    });
-  } finally {
-    clearTimeout(timer);
-  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const text = await res.text();
-  let parsed: unknown = null;
-  if (text) {
+    let res: Response;
     try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
+      res = await fetch(targetUrl.toString(), {
+        method,
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: serializedBody,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      if (attempt === 0) {
+        await sleepMs(200);
+        continue;
+      }
+      const errAny = err as {
+        name?: string;
+        code?: string;
+        cause?: { code?: string };
+        message?: string;
+      };
+      const isAbort = errAny?.name === 'AbortError';
+      const sysCode =
+        errAny?.cause?.code || errAny?.code || (isAbort ? 'NETWORK_TIMEOUT' : 'NETWORK_ERROR');
+      const rawMsg = isAbort
+        ? `Request to Firebase Realtime Database timed out after ${timeoutMs}ms`
+        : redactUrlSecrets(errAny?.message || 'Network error reaching Firebase Realtime Database');
+      throw new FirebaseRtdbError({
+        httpStatus: isAbort ? 504 : 502,
+        firebaseCode: String(sysCode),
+        databaseUrl: baseUrl,
+        endpoint: safeEndpoint,
+        path: fullRelPath,
+        rawMessage: rawMsg,
+      });
+    } finally {
+      clearTimeout(timer);
     }
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+
+    if (!res.ok) {
+      if (attempt === 0 && TRANSIENT_HTTP_STATUSES.has(res.status)) {
+        await sleepMs(200);
+        continue;
+      }
+      const errFromJson =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'error' in parsed
+          ? String((parsed as { error?: unknown }).error || '')
+          : '';
+      const rawMessage = redactUrlSecrets(
+        errFromJson || (typeof parsed === 'string' && parsed ? parsed : res.statusText || 'Firebase RTDB error')
+      );
+      const firebaseCode = classifyFirebaseErrorCode(res.status, rawMessage);
+      throw new FirebaseRtdbError({
+        httpStatus: res.status,
+        firebaseCode,
+        databaseUrl: baseUrl,
+        endpoint: safeEndpoint,
+        path: fullRelPath,
+        rawMessage,
+      });
+    }
+
+    return parsed as T;
   }
 
-  if (!res.ok) {
-    const errFromJson =
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'error' in parsed
-        ? String((parsed as { error?: unknown }).error || '')
-        : '';
-    const rawMessage = redactUrlSecrets(
-      errFromJson || (typeof parsed === 'string' && parsed ? parsed : res.statusText || 'Firebase RTDB error')
-    );
-    const firebaseCode = classifyFirebaseErrorCode(res.status, rawMessage);
-    throw new FirebaseRtdbError({
-      httpStatus: res.status,
-      firebaseCode,
-      databaseUrl: baseUrl,
-      path: fullRelPath,
-      rawMessage,
-    });
-  }
-
-  return parsed as T;
+  throw new FirebaseRtdbError({
+    httpStatus: 504,
+    firebaseCode: 'NETWORK_TIMEOUT',
+    databaseUrl: baseUrl,
+    endpoint: safeEndpoint,
+    path: fullRelPath,
+    rawMessage: 'Firebase Realtime Database request exhausted retries.',
+  });
 }
 
 export async function resolveRtdbPrefix(forceRefresh = false): Promise<string> {
@@ -404,7 +467,7 @@ export async function resolveRtdbPrefix(forceRefresh = false): Promise<string> {
   try {
     const rootKeys = await rawRtdbFetch<Record<string, unknown> | null>('GET', '', undefined, {
       shallow: true,
-      timeoutMs: 8_000,
+      timeoutMs: 6_000,
     });
     if (rootKeys && typeof rootKeys === 'object' && !Array.isArray(rootKeys)) {
       const keys = Object.keys(rootKeys);
@@ -722,14 +785,19 @@ export async function writeBalanceRecordForPhone(
   const cleanRecId = assertSafeDocId(recId);
   const cleanBody = sanitizePlainObject(payload);
 
-  const variants = buildPhoneVariants(cleanPhone);
+  const variants = buildPhoneVariants(cleanPhone).filter((v) => v !== cleanPhone);
   let targetKey = cleanPhone;
-  for (const v of variants) {
-    if (v === cleanPhone) continue;
-    const probe = await rtdbShallow(`balance_records/${v}`).catch(() => null);
-    if (probe) {
-      targetKey = v;
-      break;
+  if (variants.length > 0) {
+    const directProbe = await rtdbShallow(`balance_records/${cleanPhone}`).catch(() => null);
+    if (!directProbe) {
+      const altProbes = await Promise.all(
+        variants.map(async (v) => ({
+          variant: v,
+          hit: await rtdbShallow(`balance_records/${v}`).catch(() => null),
+        }))
+      );
+      const matched = altProbes.find((p) => p.hit);
+      if (matched) targetKey = matched.variant;
     }
   }
 
@@ -779,16 +847,26 @@ export async function findRtdbDocByIdOrFallback(
 
   for (const candidateCol of candidates) {
     if (candidateCol === 'users' || candidateCol === 'deleted_users') {
-      const variants = buildPhoneVariants(docId);
-      for (const variant of variants) {
-        const direct = await rtdbGet<unknown>(`${candidateCol}/${variant}`);
-        const norm = normalizeRtdbDoc(direct, variant);
-        if (norm) return { colName: candidateCol, key: variant, data: norm };
+      const directFirst = await rtdbGet<unknown>(`${candidateCol}/${docId}`);
+      const directNorm = normalizeRtdbDoc(directFirst, docId);
+      if (directNorm) return { colName: candidateCol, key: docId, data: directNorm };
+
+      const variants = buildPhoneVariants(docId).filter((v) => v !== docId);
+      if (variants.length > 0) {
+        const variantResults = await Promise.all(
+          variants.map(async (variant) => {
+            const raw = await rtdbGet<unknown>(`${candidateCol}/${variant}`);
+            return { variant, norm: normalizeRtdbDoc(raw, variant) };
+          })
+        );
+        const found = variantResults.find((r) => r.norm !== null);
+        if (found?.norm) return { colName: candidateCol, key: found.variant, data: found.norm };
       }
 
       // Fallback scan for uid or userId match when looking up by uid
       const allMap = await rtdbGet<unknown>(candidateCol);
       if (allMap && typeof allMap === 'object') {
+        const allVariants = buildPhoneVariants(docId);
         for (const [k, rawVal] of Object.entries(allMap as Record<string, unknown>)) {
           const norm = normalizeRtdbDoc(rawVal, k);
           if (!norm) continue;
@@ -796,7 +874,7 @@ export async function findRtdbDocByIdOrFallback(
             String(norm.id || '') === docId ||
             String(norm.uid || '') === docId ||
             String(norm.userId || '') === docId ||
-            variants.includes(String(norm.phone || ''))
+            allVariants.includes(String(norm.phone || ''))
           ) {
             return { colName: candidateCol, key: k, data: norm };
           }

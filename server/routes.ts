@@ -86,30 +86,38 @@ function signAdminSessionToken(actor: string): string {
   return `${payload}.${sig}`;
 }
 
-function handleRouteError(err: unknown, res: Response): void {
+function handleRouteError(req: Request, err: unknown, res: Response): void {
+  const reqEndpoint = req.originalUrl || req.path || '/api';
   if (err instanceof FirebaseRtdbError) {
     res.status(err.httpStatus || 500).json(err.toResponseBody());
     return;
   }
   if (err instanceof BadRequestError) {
     res.status(400).json({
-      error: err.message,
+      status: 400,
+      httpStatus: 400,
       code: err.firebaseCode,
       firebaseCode: err.firebaseCode,
-      httpStatus: 400,
+      endpoint: reqEndpoint,
       databaseUrl: getFirebaseDatabaseUrl(),
+      message: err.message,
+      error: err.message,
     });
     return;
   }
   const rawMessage = redactUrlSecrets(
     err instanceof Error && err.message ? err.message : 'Firebase Realtime Database request failed.'
   );
+  const fullMsg = `[HTTP 500] [Firebase: INTERNAL_SERVER_ERROR] ${rawMessage} (endpoint: ${reqEndpoint})`;
   res.status(500).json({
-    error: `[HTTP 500] [Firebase: INTERNAL_SERVER_ERROR] ${rawMessage}`,
+    status: 500,
+    httpStatus: 500,
     code: 'INTERNAL_SERVER_ERROR',
     firebaseCode: 'INTERNAL_SERVER_ERROR',
-    httpStatus: 500,
+    endpoint: reqEndpoint,
     databaseUrl: getFirebaseDatabaseUrl(),
+    message: fullMsg,
+    error: fullMsg,
   });
 }
 
@@ -117,7 +125,7 @@ function asyncHandler(
   fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
 ) {
   return (req: Request, res: Response, next: NextFunction) => {
-    void fn(req, res, next).catch((err) => handleRouteError(err, res));
+    void fn(req, res, next).catch((err) => handleRouteError(req, err, res));
   };
 }
 
@@ -172,7 +180,7 @@ export function createApiRouter(): Router {
   );
 
   // ---- Debug Collection Counts (live Firebase RTDB shallow key counts & exact errors) ----
-  router.get('/debug/counts', async (_req, res) => {
+  router.get('/debug/counts', async (req, res) => {
     const baseUrl = getFirebaseDatabaseUrl();
     try {
       const prefix = await resolveRtdbPrefix(true);
@@ -181,7 +189,7 @@ export function createApiRouter(): Router {
         'GET',
         prefixPath,
         undefined,
-        { shallow: true, timeoutMs: 8_000 }
+        { shallow: true, timeoutMs: 7_500 }
       );
       const detectedCollections =
         rootShallow && typeof rootShallow === 'object'
@@ -193,7 +201,7 @@ export function createApiRouter(): Router {
 
       const entries = await Promise.all(
         targetCollections.map(async (colName) => {
-          const shallow = await rtdbShallow(colName, 10_000);
+          const shallow = await rtdbShallow(colName, 7_500);
           return [colName, countShallowKeys(shallow)] as const;
         })
       );
@@ -204,6 +212,11 @@ export function createApiRouter(): Router {
 
       res.json({
         ok: true,
+        status: 200,
+        httpStatus: 200,
+        code: null,
+        firebaseCode: null,
+        endpoint: req.originalUrl || '/api/debug/counts',
         uriPresent: true,
         configured: true,
         previewFallback: false,
@@ -215,33 +228,35 @@ export function createApiRouter(): Router {
         collections: detectedCollections,
         counts,
         recordCounts: counts,
-        httpStatus: 200,
-        firebaseCode: null,
+        message: 'Connected to Firebase Realtime Database.',
         error: null,
       });
     } catch (err) {
       if (err instanceof FirebaseRtdbError) {
         res.status(err.httpStatus || 500).json({
           ok: false,
+          ...err.toResponseBody(),
           uriPresent: Boolean(baseUrl),
           configured: false,
           previewFallback: false,
           mode: 'firebase-rtdb',
           dbName: baseUrl,
           database: baseUrl,
-          databaseUrl: baseUrl,
           collections: [],
           counts: {},
           recordCounts: {},
-          httpStatus: err.httpStatus,
-          firebaseCode: err.firebaseCode,
-          error: err.message,
         });
         return;
       }
       const msg = redactUrlSecrets(err);
+      const formatted = `[HTTP 500] [Firebase: INTERNAL_SERVER_ERROR] ${msg}`;
       res.status(500).json({
         ok: false,
+        status: 500,
+        httpStatus: 500,
+        code: 'INTERNAL_SERVER_ERROR',
+        firebaseCode: 'INTERNAL_SERVER_ERROR',
+        endpoint: req.originalUrl || '/api/debug/counts',
         uriPresent: Boolean(baseUrl),
         configured: false,
         previewFallback: false,
@@ -252,9 +267,8 @@ export function createApiRouter(): Router {
         collections: [],
         counts: {},
         recordCounts: {},
-        httpStatus: 500,
-        firebaseCode: 'INTERNAL_SERVER_ERROR',
-        error: `[HTTP 500] [Firebase: INTERNAL_SERVER_ERROR] ${msg}`,
+        message: formatted,
+        error: formatted,
       });
     }
   });
@@ -266,22 +280,33 @@ export function createApiRouter(): Router {
       const body = sanitizePlainObject(req.body);
       const identifier = String(body.identifier || '').trim();
       const password = String(body.password || '');
+      const endpoint = req.originalUrl || '/api/auth/admin';
       if (!identifier || !password) {
+        const msg = '[HTTP 401] [Firebase: UNAUTHORIZED] Missing admin credentials.';
         res.status(401).json({
           authorized: false,
+          status: 401,
           httpStatus: 401,
+          code: 'UNAUTHORIZED',
           firebaseCode: 'UNAUTHORIZED',
-          error: '[HTTP 401] Missing admin credentials.',
+          endpoint,
+          message: msg,
+          error: msg,
         });
         return;
       }
 
       if (!isValidAdminCreds(identifier, password)) {
+        const msg = '[HTTP 401] [Firebase: UNAUTHORIZED] Invalid admin credentials.';
         res.status(401).json({
           authorized: false,
+          status: 401,
           httpStatus: 401,
+          code: 'UNAUTHORIZED',
           firebaseCode: 'UNAUTHORIZED',
-          error: '[HTTP 401] Invalid admin credentials.',
+          endpoint,
+          message: msg,
+          error: msg,
         });
         return;
       }
@@ -291,7 +316,7 @@ export function createApiRouter(): Router {
     })
   );
 
-  // ---- Full Snapshot Read (Direct Firebase Realtime Database) ----
+  // ---- Full Snapshot Read (Direct Firebase Realtime Database, Vercel Payload-Safe) ----
   router.get(
     '/db/snapshot',
     asyncHandler(async (req, res) => {
@@ -312,8 +337,6 @@ export function createApiRouter(): Router {
         transactionsRaw,
         editLogsRaw,
         sellItemsRaw,
-        usedScreenshotsRaw,
-        screenshotsRaw,
         balanceRecords,
         allBalanceRecords,
       ] = await Promise.all([
@@ -327,42 +350,68 @@ export function createApiRouter(): Router {
         includeDeletedUsers ? rtdbGet<unknown>('deleted_users') : Promise.resolve(null),
         rtdbGet<unknown>('buy_orders_catalog'),
         rtdbGet<unknown>('tutorials'),
-        rtdbGet<unknown>('transactions'),
-        rtdbGet<unknown>('user_edit_logs'),
+        !phone ? rtdbGet<unknown>('transactions') : Promise.resolve(null),
+        !phone ? rtdbGet<unknown>('user_edit_logs') : Promise.resolve(null),
         rtdbGet<unknown>('sell_items'),
-        rtdbGet<unknown>('used_payment_screenshots'),
-        rtdbGet<unknown>('payment_screenshots'),
         phone ? readBalanceRecordsForPhone(phone) : Promise.resolve(null),
         !phone ? readAllBalanceRecords() : Promise.resolve(null),
       ]);
 
-      const mergedOrders = {
+      const compactBigMedia = (
+        mapObj: Record<string, Record<string, unknown>>,
+        colName: string
+      ): Record<string, Record<string, unknown>> => {
+        const out: Record<string, Record<string, unknown>> = {};
+        for (const [k, rec] of Object.entries(mapObj)) {
+          const copy = { ...rec };
+          for (const field of [
+            'screenshotUrl',
+            'paymentProofUrl',
+            'screenshot',
+            'imageUrl',
+            'proofUrl',
+            'dataUrl',
+          ]) {
+            const val = copy[field];
+            if (typeof val === 'string' && val.length > 2048) {
+              copy[field] = `__rtdb_media__:${colName}:${k}:${field}`;
+            }
+          }
+          out[k] = copy;
+        }
+        return out;
+      };
+
+      const rawOrders = {
         ...normalizeRtdbMap(tradeOrdersRaw, 'tradeOrders'),
         ...normalizeRtdbMap(ordersRaw, 'orders'),
       };
+      const rawDeposits = normalizeRtdbMap(depositsRaw, 'deposits');
+      const rawAutoSell = normalizeRtdbMap(autoSellRaw, 'auto_sell_orders');
+      const rawAutoSellCamel = normalizeRtdbMap(autoSellCamelRaw, 'autoSellOrders');
 
-      const mergedScreenshots = {
-        ...normalizeRtdbMap(screenshotsRaw, 'payment_screenshots'),
-        ...normalizeRtdbMap(usedScreenshotsRaw, 'used_payment_screenshots'),
-      };
-
-      res.json({
+      // Always defer payment proof screenshots (>2KB) to on-demand preview modal fetches
+      const snapshotPayload = {
         settings,
         users: normalizeRtdbMap(usersRaw, 'users'),
-        orders: mergedOrders,
-        auto_sell_orders: normalizeRtdbMap(autoSellRaw, 'auto_sell_orders'),
-        autoSellOrders: normalizeRtdbMap(autoSellCamelRaw, 'autoSellOrders'),
-        deposits: normalizeRtdbMap(depositsRaw, 'deposits'),
+        orders: compactBigMedia(rawOrders, 'orders'),
+        auto_sell_orders: compactBigMedia(rawAutoSell, 'auto_sell_orders'),
+        autoSellOrders: compactBigMedia(rawAutoSellCamel, 'autoSellOrders'),
+        deposits: compactBigMedia(rawDeposits, 'deposits'),
         deleted_users: normalizeRtdbMap(deletedUsersRaw, 'deleted_users'),
-        buy_orders_catalog: normalizeRtdbMap(buyCatalogRaw, 'buy_orders_catalog'),
+        buy_orders_catalog: compactBigMedia(
+          normalizeRtdbMap(buyCatalogRaw, 'buy_orders_catalog'),
+          'buy_orders_catalog'
+        ),
         tutorials: normalizeRtdbMap(tutorialsRaw, 'tutorials'),
         transactions: normalizeRtdbMap(transactionsRaw, 'transactions'),
         user_edit_logs: normalizeRtdbMap(editLogsRaw, 'user_edit_logs'),
         sell_items: normalizeRtdbMap(sellItemsRaw, 'sell_items'),
-        payment_screenshots: mergedScreenshots,
         balanceRecords,
         allBalanceRecords,
-      });
+      };
+
+      res.json(snapshotPayload);
     })
   );
 

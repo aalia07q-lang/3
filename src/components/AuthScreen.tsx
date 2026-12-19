@@ -80,39 +80,39 @@ export function AuthScreen({
     if (submitting) return;
     setFormError(null);
 
-    // Exclusive Admin Login check (works even during maintenance mode)
-    if (await verifyAdminCredentials(identifier, password)) {
-      onNotify('Admin access verified.');
-      onTriggerDirectAdmin();
-      return;
-    }
-
-    if (mode === 'register') {
-      if (settings.maintenanceMode) {
-        const maintMsg = warnings?.maintenanceTitle || 'App is currently in maintenance.';
-        setFormError(maintMsg);
-        onNotify(maintMsg, 'info');
-        return;
-      }
-      const mobileCheck = validateSignupMobile(identifier);
-      if (!mobileCheck.valid) {
-        const msg =
-          mobileCheck.error ||
-          'Mobile number must start with 03 and contain exactly 11 digits (e.g. 03XXXXXXXXX).';
-        setFormError(msg);
-        onNotify(msg, 'error');
-        return;
-      }
-      if (!password || password.length < 6) {
-        const msg = 'Password must be at least 6 characters long.';
-        setFormError(msg);
-        onNotify(msg, 'error');
-        return;
-      }
-    }
-
     setSubmitting(true);
     try {
+      // Exclusive Admin Login check (works even during maintenance mode)
+      if (await verifyAdminCredentials(identifier, password)) {
+        onNotify('Admin access verified.');
+        onTriggerDirectAdmin();
+        return;
+      }
+
+      if (mode === 'register') {
+        if (settings.maintenanceMode) {
+          const maintMsg = warnings?.maintenanceTitle || 'App is currently in maintenance.';
+          setFormError(maintMsg);
+          onNotify(maintMsg, 'info');
+          return;
+        }
+        const mobileCheck = validateSignupMobile(identifier);
+        if (!mobileCheck.valid) {
+          const msg =
+            mobileCheck.error ||
+            'Mobile number must start with 03 and contain exactly 11 digits (e.g. 03XXXXXXXXX).';
+          setFormError(msg);
+          onNotify(msg, 'error');
+          return;
+        }
+        if (!password || password.length < 6) {
+          const msg = 'Password must be at least 6 characters long.';
+          setFormError(msg);
+          onNotify(msg, 'error');
+          return;
+        }
+      }
+
       if (mode === 'login') {
         const user = await loginCustomer(identifier, password);
         const promotedAdmin = isPromotedAdmin(user);
